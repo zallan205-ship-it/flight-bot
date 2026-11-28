@@ -25,12 +25,13 @@ _VALUES = {
               "parse_completed", "unexpected_scraper_exception", "unexpected_manual_search_exception",
               "unexpected_scheduler_exception", "capture_requested", "capture_saved",
               "capture_skipped_search_id", "capture_script_missing", "capture_too_large",
-              "capture_write_error", "capture_already_exists"},
+              "capture_write_error", "capture_already_exists", "capture_cleanup_error"},
     "operation": {"manual_search", "scheduled_search"},
     "stage": {"http_get", "http_post", "response_read", "consent_parse", "consent_submit",
               "consent_detect", "parse", "parse_or_fetch", "scrape", "store_or_alert"},
     "leg": {"outbound", "return"},
-    "capture_status": {"saved", "skipped", "missing", "too_large", "write_error", "already_exists"},
+    "capture_status": {"saved", "skipped", "missing", "too_large", "write_error", "already_exists",
+                       "cleanup_error"},
 }
 _HEX_ID = re.compile(r"^[0-9a-f]{32}$")
 _SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")

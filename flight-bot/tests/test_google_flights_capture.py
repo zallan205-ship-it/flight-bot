@@ -2,6 +2,7 @@ import io
 import logging
 import os
 import stat
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from unittest.mock import Mock
@@ -86,14 +87,14 @@ def test_outbound_and_return_capture_are_independent(tmp_path, monkeypatch):
 def test_outbound_failure_does_not_prevent_return_capture(tmp_path, monkeypatch):
     monkeypatch.setenv("FLIGHTBOT_CAPTURE_SEARCH_ID", "42")
     monkeypatch.setenv("FLIGHTBOT_CAPTURE_DIR", str(tmp_path))
-    original_open = google_flights.os.open
+    original_link = google_flights.os.link
 
-    def failing_outbound(filename, *args, **kwargs):
-        if filename.endswith("-outbound.json"):
+    def failing_outbound(source, destination, *args, **kwargs):
+        if destination.endswith("-outbound.json"):
             raise OSError("outbound failed")
-        return original_open(filename, *args, **kwargs)
+        return original_link(source, destination, *args, **kwargs)
 
-    monkeypatch.setattr(google_flights.os, "open", failing_outbound)
+    monkeypatch.setattr(google_flights.os, "link", failing_outbound)
     _capture(leg="outbound")
     _capture(leg="return")
     assert not (tmp_path / "google-flights-42-outbound.json").exists()
@@ -167,6 +168,171 @@ def test_partial_write_removes_incomplete_capture(tmp_path, monkeypatch):
     private = tmp_path / "private"
     assert list(private.iterdir()) == []
     assert SECRET not in stream.getvalue()
+
+
+def test_final_name_is_not_visible_until_write_finishes(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLIGHTBOT_CAPTURE_SEARCH_ID", "42")
+    monkeypatch.setenv("FLIGHTBOT_CAPTURE_DIR", str(tmp_path))
+    started, continue_write = threading.Event(), threading.Event()
+    original_fdopen = google_flights.os.fdopen
+
+    class PausedWriter:
+        def __init__(self, fd, *args, **kwargs):
+            self.file = original_fdopen(fd, *args, **kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return self.file.__exit__(*args)
+
+        def write(self, data):
+            started.set()
+            assert continue_write.wait(timeout=5)
+            return self.file.write(data)
+
+    monkeypatch.setattr(google_flights.os, "fdopen", PausedWriter)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(_capture)
+        assert started.wait(timeout=5)
+        assert not (tmp_path / "google-flights-42-outbound.json").exists()
+        continue_write.set()
+        future.result(timeout=5)
+    assert (tmp_path / "google-flights-42-outbound.json").read_text() == '{"payload":[1,2,3]}'
+
+
+def test_fdopen_failure_closes_descriptor_and_removes_temporary(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLIGHTBOT_CAPTURE_SEARCH_ID", "42")
+    monkeypatch.setenv("FLIGHTBOT_CAPTURE_DIR", str(tmp_path))
+    opened = []
+    original_open, original_close = google_flights.os.open, google_flights.os.close
+
+    def track_open(*args, **kwargs):
+        fd = original_open(*args, **kwargs)
+        if str(args[0]).endswith(".tmp"):
+            opened.append(fd)
+        return fd
+
+    monkeypatch.setattr(google_flights.os, "open", track_open)
+    monkeypatch.setattr(google_flights.os, "fdopen", lambda *_a, **_k: (_ for _ in ()).throw(OSError("fdopen failed")))
+    _capture()
+    assert opened
+    with pytest.raises(OSError):
+        original_close(opened[-1])
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_publish_failure_removes_temporary(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLIGHTBOT_CAPTURE_SEARCH_ID", "42")
+    monkeypatch.setenv("FLIGHTBOT_CAPTURE_DIR", str(tmp_path))
+    monkeypatch.setattr(google_flights.os, "link", lambda *_a, **_k: (_ for _ in ()).throw(OSError("link failed")))
+    _capture()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_temporary_name_collision_preserves_preexisting_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLIGHTBOT_CAPTURE_SEARCH_ID", "42")
+    monkeypatch.setenv("FLIGHTBOT_CAPTURE_DIR", str(tmp_path))
+    temporary_name = ".capture-fixed.tmp"
+    existing = tmp_path / temporary_name
+    existing.write_text("preexisting temporary content")
+    monkeypatch.setattr(google_flights.secrets, "token_hex", lambda _n: "fixed")
+
+    _capture()
+
+    assert existing.read_text() == "preexisting temporary content"
+    assert list(tmp_path.iterdir()) == [existing]
+    assert not (tmp_path / "google-flights-42-outbound.json").exists()
+
+
+def test_publish_and_temporary_cleanup_failures_emit_both_errors(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLIGHTBOT_CAPTURE_SEARCH_ID", "42")
+    monkeypatch.setenv("FLIGHTBOT_CAPTURE_DIR", str(tmp_path))
+    monkeypatch.setattr(google_flights.os, "link", lambda *_a, **_k: (_ for _ in ()).throw(OSError("sensitive publish detail")))
+    monkeypatch.setattr(google_flights.os, "unlink", lambda *_a, **_k: (_ for _ in ()).throw(OSError("sensitive cleanup detail")))
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(diagnostics._JsonFormatter())
+    logger = diagnostics.get_logger()
+    logger.addHandler(handler)
+    try:
+        _capture()
+    finally:
+        logger.removeHandler(handler)
+
+    output = stream.getvalue()
+    assert '"event":"capture_write_error"' in output
+    assert '"event":"capture_cleanup_error"' in output
+    assert "sensitive publish detail" not in output
+    assert "sensitive cleanup detail" not in output
+    assert str(tmp_path) not in output
+    # The failed unlink leaves only the temporary this invocation created.
+    leftovers = list(tmp_path.iterdir())
+    assert len(leftovers) == 1
+    assert leftovers[0].name.startswith(".capture-")
+
+
+def test_unlink_failure_after_publish_is_cleanup_error_not_write_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLIGHTBOT_CAPTURE_SEARCH_ID", "42")
+    monkeypatch.setenv("FLIGHTBOT_CAPTURE_DIR", str(tmp_path))
+    original_unlink = google_flights.os.unlink
+
+    def failing_unlink(path, *args, **kwargs):
+        if str(path).endswith(".tmp"):
+            raise OSError("sensitive cleanup detail")
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(google_flights.os, "unlink", failing_unlink)
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(diagnostics._JsonFormatter())
+    logger = diagnostics.get_logger()
+    logger.addHandler(handler)
+    try:
+        _capture()
+    finally:
+        logger.removeHandler(handler)
+
+    final_file = tmp_path / "google-flights-42-outbound.json"
+    assert final_file.read_text() == '{"payload":[1,2,3]}'
+    assert len(list(tmp_path.glob(".capture-*.tmp"))) == 1
+    output = stream.getvalue()
+    assert '"event":"capture_saved"' in output
+    assert '"event":"capture_cleanup_error"' in output
+    assert '"event":"capture_write_error"' not in output
+    assert str(tmp_path) not in output
+    assert "sensitive cleanup detail" not in output
+
+
+def test_existing_capture_unlink_failure_is_cleanup_error_not_write_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLIGHTBOT_CAPTURE_SEARCH_ID", "42")
+    monkeypatch.setenv("FLIGHTBOT_CAPTURE_DIR", str(tmp_path))
+    final_file = tmp_path / "google-flights-42-outbound.json"
+    final_file.write_text("preexisting content")
+    original_unlink = google_flights.os.unlink
+
+    def failing_unlink(path, *args, **kwargs):
+        if str(path).endswith(".tmp"):
+            raise OSError("sensitive cleanup detail")
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(google_flights.os, "unlink", failing_unlink)
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(diagnostics._JsonFormatter())
+    logger = diagnostics.get_logger()
+    logger.addHandler(handler)
+    try:
+        _capture()
+    finally:
+        logger.removeHandler(handler)
+
+    assert final_file.read_text() == "preexisting content"
+    assert len(list(tmp_path.glob(".capture-*.tmp"))) == 1
+    output = stream.getvalue()
+    assert '"event":"capture_already_exists"' in output
+    assert '"event":"capture_cleanup_error"' in output
+    assert '"event":"capture_write_error"' not in output
 
 
 def test_existing_directory_with_wrong_owner_is_rejected(tmp_path, monkeypatch):
@@ -260,14 +426,19 @@ def test_capture_error_does_not_prevent_search_leg_parsing(tmp_path, monkeypatch
     monkeypatch.setenv("FLIGHTBOT_CAPTURE_SEARCH_ID", "42")
     monkeypatch.setenv("FLIGHTBOT_CAPTURE_DIR", str(tmp_path))
     monkeypatch.setattr(google_flights, "_fetch_html", lambda _query: HTML)
-    original_open = google_flights.os.open
+    original_link = google_flights.os.link
 
-    def failing_capture_open(filename, *args, **kwargs):
-        if filename.endswith("-outbound.json"):
+    def failing_capture_link(source, destination, *args, **kwargs):
+        if destination.endswith("-outbound.json"):
             raise OSError("capture failed")
-        return original_open(filename, *args, **kwargs)
+        return original_link(source, destination, *args, **kwargs)
 
-    monkeypatch.setattr(google_flights.os, "open", failing_capture_open)
+    monkeypatch.setattr(google_flights.os, "link", failing_capture_link)
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(diagnostics._JsonFormatter())
+    logger = diagnostics.get_logger()
+    logger.addHandler(handler)
     flight = Mock()
     flight.price = "50.00"
     flight.airlines = ["Airline"]
@@ -275,10 +446,16 @@ def test_capture_error_does_not_prevent_search_leg_parsing(tmp_path, monkeypatch
     segment.departure.time = (9, 30)
     flight.flights = [segment]
     monkeypatch.setattr(google_flights, "parse", lambda _html: [flight])
-    with diagnostic_context(operation="scheduled_search", search_id=42, leg="outbound"):
-        result = google_flights.search_leg("PSA", "CAG", datetime(2027, 1, 1))
+    try:
+        with diagnostic_context(operation="scheduled_search", search_id=42, leg="outbound"):
+            result = google_flights.search_leg("PSA", "CAG", datetime(2027, 1, 1))
+    finally:
+        logger.removeHandler(handler)
     assert len(result) == 1
     assert result[0].price_eur == 50.0
+    assert result[0].airlines == ["Airline"]
+    assert '"event":"capture_write_error"' in stream.getvalue()
+    assert not (tmp_path / "google-flights-42-outbound.json").exists()
 
 
 def test_diagnostic_context_reaches_scraper_thread(tmp_path, monkeypatch):

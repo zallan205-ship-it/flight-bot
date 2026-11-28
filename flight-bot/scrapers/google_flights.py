@@ -47,6 +47,7 @@ import hashlib
 import logging
 import os
 from pathlib import Path
+import secrets
 import stat
 from urllib.parse import urlsplit
 
@@ -121,22 +122,56 @@ def _capture_search_script(html: str) -> None:
                     or stat.S_IMODE(directory_info.st_mode) != 0o700):
                 raise PermissionError("capture directory is not private")
             filename = f"google-flights-{fields['search_id']}-{leg}.json"
+            temporary = f".capture-{secrets.token_hex(16)}.tmp"
+            fd = None
+            temporary_created = False
             try:
-                fd = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                # Create privately under the already-verified directory. The
+                # final name remains absent until the complete file is closed.
+                fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
                              getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=current_fd)
-            except FileExistsError:
-                emit("capture_already_exists", capture_status="already_exists")
-                return
-            try:
-                with os.fdopen(fd, "wb") as output:
-                    output.write(encoded)
-            except Exception:
+                temporary_created = True
                 try:
-                    os.unlink(filename, dir_fd=current_fd)
+                    output = os.fdopen(fd, "wb")
+                except Exception:
+                    os.close(fd)
+                    fd = None
+                    raise
+                fd = None  # fdopen owns the descriptor from here on.
+                with output:
+                    output.write(encoded)
+                try:
+                    # A hard link publishes atomically and fails if filename
+                    # already exists; unlike rename/replace it cannot clobber.
+                    os.link(temporary, filename, src_dir_fd=current_fd,
+                            dst_dir_fd=current_fd, follow_symlinks=False)
+                except FileExistsError:
+                    emit("capture_already_exists", capture_status="already_exists")
+                    try:
+                        os.unlink(temporary, dir_fd=current_fd)
+                    except OSError:
+                        emit("capture_cleanup_error", capture_status="cleanup_error")
+                    return
+                emit("capture_saved", capture_status="saved")
+                try:
+                    os.unlink(temporary, dir_fd=current_fd)
                 except OSError:
-                    pass
+                    # Publication succeeded: a stale temporary is a cleanup
+                    # issue, not a failed capture. Keep the diagnostic generic
+                    # so neither paths nor exception text reach the logs.
+                    emit("capture_cleanup_error", capture_status="cleanup_error")
+            except Exception:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                if temporary_created:
+                    try:
+                        os.unlink(temporary, dir_fd=current_fd)
+                    except OSError:
+                        emit("capture_cleanup_error", capture_status="cleanup_error")
                 raise
-            emit("capture_saved", capture_status="saved")
         finally:
             os.close(current_fd)
     except Exception as exc:
