@@ -38,6 +38,41 @@ main.py             # entry point
      per iniziare — nessuno è stato ancora scelto, da decidere)
 3. `python main.py`
 
+### Acquisizione diagnostica temporanea Google Flights
+
+Per acquisire le risposte di una ricerca automatica, imposta
+`FLIGHTBOT_CAPTURE_SEARCH_ID` all'ID numerico della ricerca da osservare.
+La cattura include le tratte outbound e return delle ricerche pianificate; le
+ricerche manuali non producono file. Il contenuto di `script.ds:1` viene scritto
+senza modifiche e senza altre richieste a Google. La variabile può essere
+impostata nell'ambiente del processo o nel file `.env` già caricato da
+`python-dotenv`.
+
+La directory predefinita è
+`~/.local/state/flight-bot/captures`; per cambiarla imposta
+`FLIGHTBOT_CAPTURE_DIR`. Le directory mancanti vengono create con permessi
+`0700`. La directory finale di cattura deve appartenere all'utente del bot
+ed avere permessi `0700`: se esiste già e non rispetta questi requisiti,
+la cattura si interrompe senza modificarla. I file
+`google-flights-<ID ricerca>-outbound.json` e
+`google-flights-<ID ricerca>-return.json` vengono creati con permessi `0600` e
+non vengono mai sovrascritti. Ogni tratta è acquisita indipendentemente; se il
+file di una tratta esiste già, l'evento diagnostico segnala che quella cattura
+è già avvenuta. Verifica directory e file con:
+
+```bash
+stat -c '%a %U %n' ~/.local/state/flight-bot/captures
+stat -c '%a %U %n' ~/.local/state/flight-bot/captures/*
+```
+
+Per riarmare una tratta, arresta il bot, elimina il relativo file
+`google-flights-<ID ricerca>-<tratta>.json` e riavvia il processo con
+`FLIGHTBOT_CAPTURE_SEARCH_ID` impostato. Per disattivare la cattura rimuovi la
+variabile dall'ambiente o dal `.env` e riavvia il bot. Il contenuto catturato
+può includere dati di volo ed è conservato localmente: gestiscilo come dato
+diagnostico privato. La cattura è limitata a 5 MiB; errori di cattura non
+interrompono lo scraping e nei log non viene mai scritto il contenuto.
+
 ## Cosa è già deciso e implementato
 
 - Schema DB con storico prezzi, per calcolare medie e calibrare i periodi rossi
