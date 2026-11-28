@@ -45,6 +45,9 @@ from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import logging
+import os
+from pathlib import Path
+import stat
 from urllib.parse import urlsplit
 
 from primp import Client, PrimpError
@@ -55,7 +58,7 @@ from fast_flights.parser import parse
 from fast_flights.exceptions import FlightsNotFound
 
 from . import ScrapedPrice, FlightOption
-from diagnostics import diagnostic_context, emit, emit_exception
+from diagnostics import current_fields, diagnostic_context, emit, emit_exception
 
 GOOGLE_FLIGHTS_URL = "https://www.google.com/travel/flights"
 
@@ -65,6 +68,81 @@ GOOGLE_FLIGHTS_URL = "https://www.google.com/travel/flights"
 # Senza questo limite una richiesta rimasta appesa bloccherebbe senza fine il
 # chiamante (bot o scheduler).
 HTTP_TIMEOUT_SECONDS = 30
+CAPTURE_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _capture_search_script(html: str) -> None:
+    """Capture script.ds:1 once per leg for the selected scheduled search."""
+    configured_id = os.environ.get("FLIGHTBOT_CAPTURE_SEARCH_ID")
+    if not configured_id:
+        return
+    fields = current_fields()
+    leg = fields.get("leg")
+    if fields.get("operation") != "scheduled_search" or leg not in {"outbound", "return"}:
+        return
+    emit("capture_requested")
+    if not configured_id.isdecimal() or configured_id != str(fields.get("search_id", "")):
+        emit("capture_skipped_search_id", capture_status="skipped")
+        return
+    try:
+        parser = LexborHTMLParser(html)
+        script = parser.css_first(r"script.ds\:1")
+        if script is None:
+            emit("capture_script_missing", capture_status="missing")
+            return
+        content = script.text()
+        encoded = content.encode("utf-8")
+        if len(encoded) > CAPTURE_MAX_BYTES:
+            emit("capture_too_large", capture_status="too_large")
+            return
+        directory = Path(os.environ.get(
+            "FLIGHTBOT_CAPTURE_DIR",
+            str(Path.home() / ".local" / "state" / "flight-bot" / "captures"),
+        )).absolute()
+        # Traverse using directory descriptors so symlinks are rejected and
+        # later path replacements cannot redirect the write.
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        current_fd = os.open(directory.anchor, flags)
+        try:
+            for name in directory.parts[1:]:
+                try:
+                    next_fd = os.open(name, flags, dir_fd=current_fd)
+                except FileNotFoundError:
+                    try:
+                        os.mkdir(name, mode=0o700, dir_fd=current_fd)
+                    except FileExistsError:
+                        pass
+                    next_fd = os.open(name, flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = next_fd
+            directory_info = os.fstat(current_fd)
+            if (not stat.S_ISDIR(directory_info.st_mode)
+                    or directory_info.st_uid != os.getuid()
+                    or stat.S_IMODE(directory_info.st_mode) != 0o700):
+                raise PermissionError("capture directory is not private")
+            filename = f"google-flights-{fields['search_id']}-{leg}.json"
+            try:
+                fd = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                             getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=current_fd)
+            except FileExistsError:
+                emit("capture_already_exists", capture_status="already_exists")
+                return
+            try:
+                with os.fdopen(fd, "wb") as output:
+                    output.write(encoded)
+            except Exception:
+                try:
+                    os.unlink(filename, dir_fd=current_fd)
+                except OSError:
+                    pass
+                raise
+            emit("capture_saved", capture_status="saved")
+        finally:
+            os.close(current_fd)
+    except Exception as exc:
+        # Diagnostic capture must never change the scrape result or leak the
+        # response body through exception text/logging.
+        emit_exception("capture_write_error", exc, capture_status="write_error")
 
 # Un solo client, riusato tra le chiamate: dopo il primo superamento del muro
 # di consenso, il cookie ottenuto resta valido per tutte le richieste
@@ -285,6 +363,7 @@ def search_leg(origin: str, destination: str, date: datetime,
 
     try:
         html = _fetch_html(query)
+        _capture_search_script(html)
         if 'class="ds:1"' not in html and "AF_initDataCallback" not in html:
             emit("parse_anomaly", level=logging.WARNING, stage="parse",
                  has_expected_marker=False)

@@ -12,7 +12,7 @@ from contextlib import contextmanager
 
 _FIELDS = (
     "event", "severity", "operation", "stage", "correlation_id", "cycle_id",
-    "search_id", "attempt", "leg", "exception_type", "status_code",
+    "search_id", "attempt", "leg", "exception_type", "status_code", "capture_status",
     "response_bytes", "body_sha256", "has_expected_marker", "consent_redirect",
 )
 _context = contextvars.ContextVar("flight_bot_diagnostic_context", default={})
@@ -23,11 +23,14 @@ _VALUES = {
               "response_read", "response_anomaly", "consent_detected", "consent_anomaly",
               "consent_submitted", "consent_redirect", "parse_anomaly", "parse_started",
               "parse_completed", "unexpected_scraper_exception", "unexpected_manual_search_exception",
-              "unexpected_scheduler_exception"},
+              "unexpected_scheduler_exception", "capture_requested", "capture_saved",
+              "capture_skipped_search_id", "capture_script_missing", "capture_too_large",
+              "capture_write_error", "capture_already_exists"},
     "operation": {"manual_search", "scheduled_search"},
     "stage": {"http_get", "http_post", "response_read", "consent_parse", "consent_submit",
               "consent_detect", "parse", "parse_or_fetch", "scrape", "store_or_alert"},
     "leg": {"outbound", "return"},
+    "capture_status": {"saved", "skipped", "missing", "too_large", "write_error", "already_exists"},
 }
 _HEX_ID = re.compile(r"^[0-9a-f]{32}$")
 _SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
