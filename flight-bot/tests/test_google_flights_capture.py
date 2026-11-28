@@ -345,6 +345,7 @@ def test_existing_directory_with_wrong_owner_is_rejected(tmp_path, monkeypatch):
     def fstat_with_foreign_owner(fd):
         original_info = original_fstat(fd)
         info = Mock(wraps=original_info)
+        info.st_mode = original_info.st_mode
         info.st_uid = original_info.st_uid + 1
         return info
 
