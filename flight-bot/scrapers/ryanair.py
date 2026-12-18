@@ -53,10 +53,13 @@ def _fetch_month(origin: str, destination: str, month: str) -> dict[str, dict]:
             f"Richiesta tariffe Ryanair fallita ({type(exc).__name__})",
             status_code=getattr(exc, "status_code", None)
             if isinstance(getattr(exc, "status_code", None), int) else None,
+            kind="http" if isinstance(getattr(exc, "status_code", None), int)
+            else "transport",
         ) from exc
     except Exception as exc:
         raise ScraperError(
-            f"Risposta tariffe Ryanair non interpretabile ({type(exc).__name__})"
+            f"Risposta tariffe Ryanair non interpretabile ({type(exc).__name__})",
+            kind="parse",
         ) from exc
 
     fares: dict[str, dict] = {}

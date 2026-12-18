@@ -69,6 +69,18 @@ def _reset_scheduler_failure_state(monkeypatch):
     _clear()
 
 
+@pytest.fixture(autouse=True)
+def _reset_consent_cooldown():
+    """Il cooldown consenso è stato di modulo: azzerarlo tra un test e l'altro."""
+    def _clear():
+        module = sys.modules.get("scrapers.google_flights")
+        if module is not None:
+            module._reset_consent_cooldown()
+    _clear()
+    yield
+    _clear()
+
+
 @pytest.fixture
 def mock_client():
     """Mock del client HTTP (primp.Client)."""

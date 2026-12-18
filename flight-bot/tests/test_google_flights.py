@@ -299,6 +299,8 @@ class TestSearchLegQueryFilters:
         date = datetime(2026, 12, 25)
         query = object()
         mock_build_query.return_value = query
+        # Pagina valida senza voli: marker ds:1 presente, parse vuoto.
+        mock_fetch_html.return_value = '<script class="ds:1">AF_initDataCallback({});</script>'
         mock_parse.return_value = []
 
         search_leg("PSA", "CAG", date, earliest_hour=6, latest_hour=12)

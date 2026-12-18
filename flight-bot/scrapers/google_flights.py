@@ -49,6 +49,8 @@ import os
 from pathlib import Path
 import secrets
 import stat
+import threading
+import time
 from urllib.parse import urlsplit
 
 from primp import Client, PrimpError
@@ -70,6 +72,34 @@ GOOGLE_FLIGHTS_URL = "https://www.google.com/travel/flights"
 # chiamante (bot o scheduler).
 HTTP_TIMEOUT_SECONDS = 30
 CAPTURE_MAX_BYTES = 5 * 1024 * 1024
+
+# Cooldown dopo un consent_required: finché Google richiede una scelta di
+# consenso, ogni ricerca del ciclo rifarebbe la stessa richiesta scaricando
+# la pagina di consenso (~885 KB) senza possibilità di successo. Per questo
+# periodo le chiamate sollevano subito ScraperError consent_required senza
+# richiesta HTTP; scaduto il cooldown si riprova normalmente (il consenso
+# potrebbe nel frattempo essere stato risolto o Google aver cambiato rotta).
+CONSENT_COOLDOWN_SECONDS = 6 * 3600
+_consent_cooldown_until = 0.0  # time.monotonic() di scadenza, 0 = nessun cooldown
+_consent_cooldown_lock = threading.Lock()
+
+
+def _consent_cooldown_active() -> bool:
+    with _consent_cooldown_lock:
+        return time.monotonic() < _consent_cooldown_until
+
+
+def _start_consent_cooldown() -> None:
+    global _consent_cooldown_until
+    with _consent_cooldown_lock:
+        _consent_cooldown_until = time.monotonic() + CONSENT_COOLDOWN_SECONDS
+
+
+def _reset_consent_cooldown() -> None:
+    """Azzera il cooldown (usato dai test per non filtrare stato tra casi)."""
+    global _consent_cooldown_until
+    with _consent_cooldown_lock:
+        _consent_cooldown_until = 0.0
 
 
 def _capture_search_script(html: str) -> None:
@@ -209,16 +239,32 @@ class ScraperError(RuntimeError):
       timed_out   : True se la richiesta e' scaduta (timeout)
     Valgono None / False in tutti gli altri casi (parser, consenso strutturale,
     FlightsNotFound, errori di connessione...).
+
+    `kind` classifica l'errore in modo strutturato, per log e policy senza
+    leggere il messaggio: "consent_required", "http", "timeout", "transport",
+    "parse", "unexpected_response", "flights_not_found", "unknown". Se non
+    passato viene dedotto da consent_required / timed_out / status_code.
     """
 
     def __init__(self, message: str = "", *, status_code: int | None = None,
-                 timed_out: bool = False, consent_required: bool = False):
+                 timed_out: bool = False, consent_required: bool = False,
+                 kind: str | None = None):
         super().__init__(message)
         self.status_code = status_code
         self.timed_out = timed_out
         # True quando Google richiede una scelta di consenso: non è un
         # errore temporaneo e non va ritentato né aggirato automaticamente.
         self.consent_required = consent_required
+        if kind is None:
+            if consent_required:
+                kind = "consent_required"
+            elif timed_out:
+                kind = "timeout"
+            elif status_code is not None:
+                kind = "http"
+            else:
+                kind = "unknown"
+        self.kind = kind
 
 
 def _request(method: str, url: str, **kwargs):
@@ -236,6 +282,7 @@ def _request(method: str, url: str, **kwargs):
         raise ScraperError(
             f"Richiesta {method.upper()} a Google fallita ({type(exc).__name__})",
             timed_out=isinstance(exc, PrimpTimeoutError),    # include DNSTimeoutError
+            kind="timeout" if isinstance(exc, PrimpTimeoutError) else "transport",
         ) from exc
     try:
         response.raise_for_status()
@@ -247,6 +294,7 @@ def _request(method: str, url: str, **kwargs):
             f"Google ha risposto con errore HTTP "
             f"{getattr(response, 'status_code', '?')} alla richiesta {method.upper()}",
             status_code=status if isinstance(status, int) else None,
+            kind="http",
         ) from exc
     try:
         final_host = urlsplit(getattr(response, "url", "")).hostname
@@ -286,6 +334,7 @@ def _response_text(response) -> str:
         raise ScraperError(
             f"Lettura della risposta di Google fallita ({type(exc).__name__})",
             timed_out=True,
+            kind="timeout",
         ) from exc
     except Exception as exc:
         emit_exception("response_read_error", exc, stage="response_read")
@@ -305,6 +354,13 @@ def _response_text(response) -> str:
 
 
 def _fetch_html(query) -> str:
+    if _consent_cooldown_active():
+        emit("consent_cooldown", level=logging.WARNING, stage="consent_detect")
+        raise ScraperError(
+            "Google richiede una scelta di consenso (cooldown attivo): "
+            "ricerca interrotta senza richiesta HTTP.",
+            consent_required=True,
+        )
     response = _request("get", GOOGLE_FLIGHTS_URL, params=query.params())
 
     if urlsplit(response.url).hostname == "consent.google.com":
@@ -315,6 +371,7 @@ def _fetch_html(query) -> str:
         emit("consent_redirect", stage="consent_detect")
         _response_text(response)
         emit("consent_required", level=logging.WARNING, stage="consent_detect")
+        _start_consent_cooldown()
         raise ScraperError(
             "Google richiede una scelta di consenso: ricerca interrotta "
             "senza inviare alcuna accettazione automatica.",
@@ -370,13 +427,23 @@ def search_leg(origin: str, destination: str, date: datetime,
     try:
         html = _fetch_html(query)
         _capture_search_script(html)
-        if 'class="ds:1"' not in html and "AF_initDataCallback" not in html:
+        has_marker = 'class="ds:1"' in html or "AF_initDataCallback" in html
+        if not has_marker:
             emit("parse_anomaly", level=logging.WARNING, stage="parse",
                  has_expected_marker=False)
         emit("parse_started", stage="parse")
         result = parse(html)
-        emit("parse_completed", stage="parse",
-             has_expected_marker=('class="ds:1"' in html or "AF_initDataCallback" in html))
+        emit("parse_completed", stage="parse", has_expected_marker=has_marker)
+        if not result and not has_marker:
+            # Una risposta valida senza voli contiene comunque lo script
+            # ds:1 / AF_initDataCallback (verificato nei fixture): una
+            # pagina senza marker e senza risultati non è "nessun volo",
+            # è una risposta inattesa (blocco, captcha, cambio formato).
+            raise ScraperError(
+                "Risposta di Google Flights senza i marker attesi e senza "
+                "risultati: non è una risposta valida senza voli",
+                kind="unexpected_response",
+            )
     except FlightsNotFound as exc:
         emit_exception("parse_anomaly", exc, stage="parse")
         # fast-flights solleva FlightsNotFound quando Google risponde con un
@@ -386,14 +453,16 @@ def search_leg(origin: str, destination: str, date: datetime,
         # distinguiamo (ancora) rate limit, anti-bot, query invalida ecc.
         raise ScraperError(
             "Google Flights ha risposto con un errore (FlightsNotFound / "
-            f"errorHasStatus: {exc}); non e' una risposta valida senza voli"
+            f"errorHasStatus: {exc}); non e' una risposta valida senza voli",
+            kind="flights_not_found",
         ) from exc
     except ScraperError:
         raise
     except Exception as exc:
         emit_exception("unexpected_scraper_exception", exc, stage="parse_or_fetch")
         raise ScraperError(
-            f"Analisi della pagina Google Flights fallita ({type(exc).__name__})"
+            f"Analisi della pagina Google Flights fallita ({type(exc).__name__})",
+            kind="parse",
         ) from exc
 
     opzioni = []
