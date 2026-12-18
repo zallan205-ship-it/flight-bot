@@ -142,15 +142,14 @@ Logica testata end-to-end con un DB SQLite in memoria (baseline, generazione
 chiavi, formattazione messaggi) — non solo verificata sintatticamente.
 
 
-## Aggiornamento — orario del volo negli alert, filtro orario solo sui weekend automatici
+## Aggiornamento — orario del volo negli alert, nessun filtro orario sui weekend automatici
 
 - Ogni alert mostra ora l'orario reale del volo (es. "Andata: 14/11/2026 19:35"),
   non solo la data.
-- Il filtro "partenza serale" (sabato/domenica dalle 17:00) si applica SOLO ai
-  weekend automatici, tramite `earliest_departure_hour` — un parametro nativo
-  di `fast-flights` che passa il filtro direttamente a Google (non un filtro
-  fatto in locale sui risultati, verificato leggendo il codice sorgente della
-  libreria).
+- I weekend automatici NON applicano nessun filtro orario: partenza del sabato
+  e ritorno della domenica sono accettati a qualsiasi orario. Resta attivo il
+  vincolo dei soli voli diretti. L'orario effettivo del volo viene mostrato
+  nell'alert.
 - I monitoraggi manuali (`/monitora ORIGINE DESTINAZIONE DATA`) NON applicano
   nessun filtro orario: coprono tutti i voli disponibili in quella data.
 - **Punto non verificabile da qui**: per le ricerche andata+ritorno, l'orario

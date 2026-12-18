@@ -17,8 +17,6 @@ from datetime import datetime
 
 from db import SessionLocal
 from models import MonitoredSearch
-from config import WEEKEND_DEPARTURE_MIN_HOUR, WEEKEND_RETURN_MIN_HOUR
-from models import MonitorType
 from scrapers.google_flights import scrape_price as scrape_google
 from alerts import maybe_send_alert
 from telegram import Bot
@@ -43,12 +41,10 @@ async def main():
             print(f"- {search.flight_key}: {search.origin} -> {search.destination}, "
                   f"andata {search.departure_date:%d/%m/%Y}...")
 
-            if search.monitor_type == MonitorType.AUTO_WEEKEND:
-                earliest_departure_hour = WEEKEND_DEPARTURE_MIN_HOUR
-                earliest_return_hour = WEEKEND_RETURN_MIN_HOUR if search.return_date else None
-            else:
-                earliest_departure_hour = None
-                earliest_return_hour = None
+            # Come nel ciclo automatico: nessun filtro orario, nemmeno per i
+            # weekend automatici.
+            earliest_departure_hour = None
+            earliest_return_hour = None
 
             try:
                 result = scrape_google(

@@ -250,17 +250,14 @@ async def _scrape_search(session, search: MonitoredSearch):
     numeri): la lettura degli attributi della ricerca e il rilascio della connessione DB
     avvengono prima, sul thread dell'event loop.
     """
-    # Il filtro sull'orario vale in due casi: i weekend automatici
-    # (fascia serale fissa da config) e i monitoraggi nati da /cerca
-    # (fascia stretta attorno al volo scelto, salvata sulla singola
-    # ricerca). I monitoraggi manuali "normali" (senza passare da
-    # /cerca) non hanno nessun filtro, come da requisito originale.
+    # I weekend automatici accettano qualsiasi orario di partenza e ritorno.
+    # L'orario effettivo del volo viene mostrato nel messaggio di allerta.
     if search.monitor_type == MonitorType.AUTO_WEEKEND:
-        earliest_departure_hour = WEEKEND_DEPARTURE_MIN_HOUR
+        earliest_departure_hour = None
         latest_departure_hour = None
-        earliest_return_hour = WEEKEND_RETURN_MIN_HOUR if search.return_date else None
+        earliest_return_hour = None
         latest_return_hour = None
-        direct_only = True  # richiesto: i weekend automatici considerano solo voli senza scali
+        direct_only = True  # i weekend automatici considerano solo voli senza scali
     else:
         earliest_departure_hour = search.earliest_departure_hour
         latest_departure_hour = search.latest_departure_hour

@@ -566,3 +566,35 @@ class TestApplicationLifecycle:
 
         assert order[-1] == "runner.shutdown"
         assert failing_step in order
+
+
+def test_auto_weekend_searches_have_no_time_filters():
+    search = SimpleNamespace(
+        id=23,
+        origin="PSA",
+        destination="CAG",
+        departure_date=datetime(2026, 12, 12, 17),
+        return_date=datetime(2026, 12, 13, 17),
+        monitor_type=MonitorType.AUTO_WEEKEND,
+        earliest_departure_hour=17,
+        latest_departure_hour=None,
+        earliest_return_hour=17,
+        latest_return_hour=None,
+    )
+    session = MagicMock()
+    run_scrape = AsyncMock(return_value=None)
+
+    async def scenario():
+        with patch.object(scheduler, "run_scrape", run_scrape), \
+             patch.object(scheduler, "_release_connection"):
+            await scheduler._scrape_search(session, search)
+
+    asyncio.run(scenario())
+
+    assert run_scrape.await_count == 1
+    kwargs = run_scrape.await_args.kwargs
+    assert kwargs["earliest_departure_hour"] is None
+    assert kwargs["latest_departure_hour"] is None
+    assert kwargs["earliest_return_hour"] is None
+    assert kwargs["latest_return_hour"] is None
+    assert kwargs["direct_only"] is True
