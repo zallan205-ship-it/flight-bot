@@ -12,7 +12,6 @@ a None per "tutti") solo dopo aver verificato che i primi vanno bene.
 Uso: python run_scrape_once.py
 """
 import asyncio
-import logging
 from datetime import datetime
 
 from db import SessionLocal
@@ -21,8 +20,9 @@ from scrapers.google_flights import scrape_price as scrape_google
 from alerts import maybe_send_alert
 from telegram import Bot
 from config import TELEGRAM_BOT_TOKEN
+from logging_setup import configure_logging
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+configure_logging()
 
 LIMITE = 3  # numero di monitoraggi da testare. Metti a None per farli tutti.
 

@@ -1,12 +1,12 @@
 import asyncio
-import logging
 
 from db import init_db
 from scheduler import start_scheduler, discover_new_weekends, deactivate_expired_searches
 from bot import build_application
 from scrape_runner import shutdown_scrape_runner
+from logging_setup import configure_logging
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+configure_logging()
 
 
 async def main():
