@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker
 
 for _name, _value in {
@@ -19,7 +19,16 @@ for _name, _value in {
     os.environ.setdefault(_name, _value)
 
 import alerts  # noqa: E402
-from models import AlertSent, Base, MonitoredSearch, MonitorType, PriceSnapshot  # noqa: E402
+import db  # noqa: E402
+from models import (  # noqa: E402
+    ALERT_TYPE_CROSS_SOURCE,
+    ALERT_TYPE_ORDINARY,
+    AlertSent,
+    Base,
+    MonitoredSearch,
+    MonitorType,
+    PriceSnapshot,
+)
 
 BASE_TIME = datetime(2026, 12, 18, 12, 0, 0)
 
@@ -291,8 +300,8 @@ def test_cross_source_level_survives_promotion(session):
 
 
 def test_legacy_alert_without_cross_source_eligibility_does_not_suppress(session):
-    # AlertSent precedente a questa regola per G94 (-6%, non minimo storico):
-    # non qualifica l'eccezione e non deve fissare il livello anti-spam.
+    # AlertSent legacy (alert_type NULL) per G94: le righe senza tipo
+    # registrato non fissano il livello anti-spam cross-source.
     search = make_search(session, MonitorType.AUTO_WEEKEND)
     add_snapshot(session, search, "ryanair", 80.0, hours_ago=15)
     add_snapshot(session, search, "ryanair", 100.0, hours_ago=12)
@@ -304,3 +313,89 @@ def test_legacy_alert_without_cross_source_eligibility_does_not_suppress(session
     text = sent_text(run_alert(session, search, snap))
     assert "Cambio fonte" in text
     assert session.query(AlertSent).count() == 2
+
+
+def test_alert_type_recorded_at_send_time(session):
+    search = make_search(session)
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=6)
+    drop = add_snapshot(session, search, "ryanair", 90.0, hours_ago=3)
+    sent_text(run_alert(session, search, drop))
+    cross = add_snapshot(session, search, "serpapi", 70.0, hours_ago=0)
+    sent_text(run_alert(session, search, cross))
+    types = [a.alert_type for a in session.query(AlertSent).order_by(AlertSent.id)]
+    assert types == [ALERT_TYPE_ORDINARY, ALERT_TYPE_CROSS_SOURCE]
+
+
+def test_ordinary_rise_does_not_suppress_later_cross_source_alert(session):
+    # Caso CodeRabbit: Ryanair 70 -> Google 120 -> Ryanair 80 (rincaro
+    # ordinario manuale) -> Google 110 -> Ryanair 82. Il rincaro ordinario
+    # a 80 non deve fissare il livello cross-source e sopprimere l'alert
+    # cross-source a 82 (-25% rispetto all'ultima rilevazione Google).
+    search = make_search(session, MonitorType.MANUAL)
+    add_snapshot(session, search, "ryanair", 70.0, hours_ago=12)
+    add_snapshot(session, search, "google_flights", 120.0, hours_ago=9)
+    rise = add_snapshot(session, search, "ryanair", 80.0, hours_ago=6)
+    text = sent_text(run_alert(session, search, rise))
+    assert "Rincaro" in text
+    add_snapshot(session, search, "google_flights", 110.0, hours_ago=3)
+    snap = add_snapshot(session, search, "ryanair", 82.0, hours_ago=0)
+    text = sent_text(run_alert(session, search, snap))
+    assert "Cambio fonte" in text
+    types = [a.alert_type for a in session.query(AlertSent).order_by(AlertSent.id)]
+    assert types == [ALERT_TYPE_ORDINARY, ALERT_TYPE_CROSS_SOURCE]
+
+
+def test_late_committed_earlier_row_does_not_lose_cross_source_level(session):
+    # Caso CodeRabbit: una riga con scraped_at precedente committata in
+    # ritardo non deve alterare il livello anti-spam registrato.
+    search = make_search(session, MonitorType.AUTO_WEEKEND)
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=12)
+    cross = add_snapshot(session, search, "google_flights", 80.0, hours_ago=9)
+    sent_text(run_alert(session, search, cross))
+    # Scrittura tardiva con timestamp precedente all'alert cross-source.
+    add_snapshot(session, search, "ryanair", 90.0, hours_ago=10)
+    add_snapshot(session, search, "ryanair", 110.0, hours_ago=6)
+    snap = add_snapshot(session, search, "google_flights", 82.0, hours_ago=0)
+    run_alert(session, search, snap).send_message.assert_not_awaited()
+    assert session.query(AlertSent).count() == 1
+
+
+def test_legacy_null_alert_type_does_not_suppress_cross_source(session):
+    # Anche una riga legacy che sembrerebbe cross-source (Google 75 dopo
+    # Ryanair 100) non fissa il livello: alert_type NULL, percorso ignoto.
+    search = make_search(session, MonitorType.AUTO_WEEKEND)
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=12)
+    legacy = add_snapshot(session, search, "google_flights", 75.0, hours_ago=9)
+    session.add(AlertSent(search_id=search.id, price_snapshot_id=legacy.id))
+    session.commit()
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=6)
+    snap = add_snapshot(session, search, "google_flights", 75.0, hours_ago=0)
+    text = sent_text(run_alert(session, search, snap))
+    assert "Cambio fonte" in text
+    assert session.query(AlertSent).count() == 2
+
+
+def test_init_db_adds_alert_type_column_to_existing_table(tmp_path, monkeypatch):
+    # Tabella alert_sent preesistente senza alert_type (schema produzione):
+    # init_db aggiunge la colonna in modo idempotente, righe preservate.
+    engine = create_engine(f"sqlite:///{tmp_path / 'legacy.db'}")
+    with engine.begin() as connection:
+        connection.execute(text(
+            "CREATE TABLE alert_sent ("
+            "id INTEGER PRIMARY KEY, search_id INTEGER NOT NULL, "
+            "price_snapshot_id INTEGER NOT NULL, sent_at DATETIME)"
+        ))
+        connection.execute(text(
+            "INSERT INTO alert_sent (id, search_id, price_snapshot_id) "
+            "VALUES (1, 1, 1)"
+        ))
+    monkeypatch.setattr(db, "engine", engine)
+    db.init_db()
+    db.init_db()  # idempotente: seconda chiamata senza errori
+    columns = {c["name"] for c in inspect(engine).get_columns("alert_sent")}
+    assert "alert_type" in columns
+    with engine.connect() as connection:
+        row = connection.execute(
+            text("SELECT alert_type FROM alert_sent WHERE id = 1")
+        ).one()
+    assert row[0] is None

@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 from telegram import Bot
 
@@ -10,7 +10,14 @@ from config import (
     PRICE_RISE_THRESHOLD_PCT,
     TELEGRAM_CHAT_ID,
 )
-from models import MonitoredSearch, PriceSnapshot, AlertSent, MonitorType
+from models import (
+    ALERT_TYPE_CROSS_SOURCE,
+    ALERT_TYPE_ORDINARY,
+    AlertSent,
+    MonitoredSearch,
+    MonitorType,
+    PriceSnapshot,
+)
 from calibration import get_optimal_window
 from baseline import get_baseline, PriceTier
 
@@ -111,87 +118,38 @@ async def maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
         return  # già segnalato un calo cross-source a un prezzo uguale o inferiore
 
     await _send_alert(session, bot, search, new_snapshot, last.price_eur,
-                      change_pct, is_drop=True, previous_source=last.source)
+                      change_pct, is_drop=True, previous_source=last.source,
+                      alert_type=ALERT_TYPE_CROSS_SOURCE)
 
 
 def _last_cross_source_alert_price(session: Session, search: MonitoredSearch) -> float | None:
     """
     Livello anti-spam cross-source per questa ricerca, o None.
 
-    AlertSent non registra il tipo di alert, quindi il percorso viene
-    ricostruito dai dati esistenti, senza nuove colonne. Un alert conta come
-    cross-source solo se, per il suo snapshot:
-    - la rilevazione precedente era di una fonte diversa;
-    - non scattava già l'alert ordinario di ribasso stessa fonte (che ha
-      precedenza sull'eccezione);
-    - era soddisfatta la condizione cross-source (calo forte rispetto alla
-      rilevazione precedente oppure nuovo minimo storico): così anche righe
-      AlertSent precedenti a questa regola non fissano il livello se non
-      avrebbero qualificato l'eccezione.
-
-    Un rincaro stessa fonte non esclude l'alert: se la condizione
-    cross-source era soddisfatta, il livello resta valido anche se la
-    ricerca viene promossa in seguito (la classificazione non deve dipendere
-    dallo stato attuale di full_monitoring).
-
-    Si considerano tutti gli snapshot committati, anche successivi a quello
-    in valutazione (scritture concorrenti di altri processi), e si restituisce
-    il prezzo più basso tra gli alert cross-source qualificati: in sequenza
-    gli alert cross-source sono strettamente decrescenti, quindi il minimo
-    coincide con l'ultimo livello segnalato.
+    Si basa solo sugli alert registrati come cross_source al momento
+    dell'invio (AlertSent.alert_type): nessuna ricostruzione a posteriori
+    dagli snapshot, che un rincaro ordinario o una scrittura committata in
+    ritardo potevano alterare. Le righe legacy con alert_type NULL non
+    fissano il livello. In sequenza gli alert cross-source sono
+    strettamente decrescenti, quindi il minimo coincide con l'ultimo
+    livello segnalato; considerare anche alert registrati da altri
+    processi sopprime correttamente una valutazione ritardata.
     """
-    alerts = session.execute(
-        select(AlertSent).where(AlertSent.search_id == search.id)
-    ).scalars().all()
-    if not alerts:
-        return None
-
-    snapshots = session.execute(
-        select(PriceSnapshot)
-        .where(PriceSnapshot.search_id == search.id)
-        .order_by(PriceSnapshot.scraped_at.asc(), PriceSnapshot.id.asc())
-    ).scalars().all()
-    by_id = {s.id: s for s in snapshots}
-    position = {s.id: i for i, s in enumerate(snapshots)}
-
-    levels = []
-    for alert in alerts:
-        snapshot = by_id.get(alert.price_snapshot_id)
-        if snapshot is None:
-            continue
-        idx = position[snapshot.id]
-        if idx == 0:
-            continue
-        previous = snapshots[idx - 1]
-        if previous.source == snapshot.source or previous.price_eur <= 0:
-            continue
-        # Precedenza ordinaria di ribasso stessa fonte.
-        same_source = next(
-            (s for s in reversed(snapshots[:idx]) if s.source == snapshot.source),
-            None,
+    return session.execute(
+        select(func.min(PriceSnapshot.price_eur))
+        .join(AlertSent, AlertSent.price_snapshot_id == PriceSnapshot.id)
+        .where(
+            AlertSent.search_id == search.id,
+            AlertSent.alert_type == ALERT_TYPE_CROSS_SOURCE,
         )
-        if same_source is not None and same_source.price_eur > 0:
-            change_pct = (
-                (snapshot.price_eur - same_source.price_eur)
-                / same_source.price_eur * 100
-            )
-            if change_pct <= -PRICE_DROP_THRESHOLD_PCT + _THRESHOLD_EPSILON:
-                continue
-        # Condizione cross-source al momento di quello snapshot.
-        change_pct = (snapshot.price_eur - previous.price_eur) / previous.price_eur * 100
-        is_strong_drop = change_pct <= -CROSS_SOURCE_DROP_THRESHOLD_PCT + _THRESHOLD_EPSILON
-        is_historic_low = snapshot.price_eur < min(
-            s.price_eur for s in snapshots[:idx]
-        )
-        if is_strong_drop or is_historic_low:
-            levels.append(snapshot.price_eur)
-    return min(levels) if levels else None
+    ).scalar_one_or_none()
 
 
 async def _send_alert(session: Session, bot: Bot, search: MonitoredSearch,
                        snapshot: PriceSnapshot, previous_price: float,
                        change_pct: float, is_drop: bool,
-                       previous_source: str | None = None) -> None:
+                       previous_source: str | None = None,
+                       alert_type: str = ALERT_TYPE_ORDINARY) -> None:
     message = _build_alert_message(session, search, snapshot, previous_price,
                                    change_pct, is_drop, previous_source)
 
@@ -202,7 +160,8 @@ async def _send_alert(session: Session, bot: Bot, search: MonitoredSearch,
         parse_mode="HTML",
     )
 
-    session.add(AlertSent(search_id=search.id, price_snapshot_id=snapshot.id))
+    session.add(AlertSent(search_id=search.id, price_snapshot_id=snapshot.id,
+                          alert_type=alert_type))
     session.commit()
 
 

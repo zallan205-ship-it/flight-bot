@@ -142,7 +142,11 @@ lanciando `python main.py` o uno script minimo che chiama
   mostrano la fonte. Eccezione: se un'altra fonte trova un calo forte (≥20%
   rispetto all'ultima rilevazione, o minimo storico della ricerca), l'alert
   parte dichiarando il cambio fonte e il confronto indicativo; non si ripete
-  per lo stesso livello di prezzo.
+  per lo stesso livello di prezzo. Il tipo di ogni alert (ordinario o
+  cross-source) e' registrato in `alert_sent.alert_type` al momento
+  dell'invio e l'anti-spam si basa su quel dato; le righe precedenti alla
+  colonna (NULL) non fissano il livello. La colonna viene aggiunta in modo
+  idempotente all'avvio se manca (migrazione additive).
 - **Promozione**: `/monitora PSACAG0491` trasforma un weekend automatico in
   monitoraggio completo — i suoi alert si spostano nel topic dei monitoraggi
   manuali e iniziano a includere anche i rincari.

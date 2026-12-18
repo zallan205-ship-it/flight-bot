@@ -104,6 +104,14 @@ class RedPeriodCalibration(Base):
     )
 
 
+# Tipi di alert registrati in AlertSent.alert_type. Le righe precedenti
+# all'introduzione della colonna hanno alert_type NULL (legacy): non
+# fissano il livello anti-spam cross-source, perche' il loro percorso non
+# e' noto con certezza (decisione Alexander 2026-12-18, Opzione A).
+ALERT_TYPE_ORDINARY = "ordinary"
+ALERT_TYPE_CROSS_SOURCE = "cross_source"
+
+
 class AlertSent(Base):
     __tablename__ = "alert_sent"
 
@@ -111,6 +119,11 @@ class AlertSent(Base):
     search_id = Column(Integer, ForeignKey("monitored_search.id"), nullable=False)
     price_snapshot_id = Column(Integer, ForeignKey("price_snapshot.id"), nullable=False)
     sent_at = Column(DateTime, default=datetime.utcnow)
+    # Percorso che ha generato l'alert (ordinary/cross_source), registrato
+    # al momento dell'invio: l'anti-spam cross-source si basa su questo
+    # dato, non su una ricostruzione a posteriori dagli snapshot.
+    # NULL = riga legacy precedente alla colonna.
+    alert_type = Column(String(16), nullable=True)
 
 
 class SerpApiQuotaUsage(Base):
