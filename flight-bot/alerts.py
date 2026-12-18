@@ -14,6 +14,10 @@ from models import MonitoredSearch, PriceSnapshot, AlertSent, MonitorType
 from calibration import get_optimal_window
 from baseline import get_baseline, PriceTier
 
+# Tolleranza per i confronti di soglia inclusivi: un calo esatto del 20%
+# (es. 50.25 -> 40.20) in virgola mobile può risultare -19.999999999999996.
+_THRESHOLD_EPSILON = 1e-9
+
 SOURCE_LABELS = {
     "google_flights": "Google Flights",
     "ryanair": "Ryanair",
@@ -81,11 +85,11 @@ async def maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
     )
     if same_source is not None and same_source.price_eur > 0:
         change_pct = (new_snapshot.price_eur - same_source.price_eur) / same_source.price_eur * 100
-        if change_pct <= -PRICE_DROP_THRESHOLD_PCT:
+        if change_pct <= -PRICE_DROP_THRESHOLD_PCT + _THRESHOLD_EPSILON:
             await _send_alert(session, bot, search, new_snapshot,
                               same_source.price_eur, change_pct, is_drop=True)
             return
-        if change_pct >= PRICE_RISE_THRESHOLD_PCT and full_monitoring:
+        if change_pct >= PRICE_RISE_THRESHOLD_PCT - _THRESHOLD_EPSILON and full_monitoring:
             await _send_alert(session, bot, search, new_snapshot,
                               same_source.price_eur, change_pct, is_drop=False)
             return
@@ -97,12 +101,12 @@ async def maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
         return
 
     change_pct = (new_snapshot.price_eur - last.price_eur) / last.price_eur * 100
-    is_strong_drop = change_pct <= -CROSS_SOURCE_DROP_THRESHOLD_PCT
+    is_strong_drop = change_pct <= -CROSS_SOURCE_DROP_THRESHOLD_PCT + _THRESHOLD_EPSILON
     is_historic_low = new_snapshot.price_eur < min(s.price_eur for s in previous_snapshots)
     if not (is_strong_drop or is_historic_low):
         return
 
-    last_cross_price = _last_cross_source_alert_price(session, search, new_snapshot)
+    last_cross_price = _last_cross_source_alert_price(session, search)
     if last_cross_price is not None and last_cross_price <= new_snapshot.price_eur:
         return  # già segnalato un calo cross-source a un prezzo uguale o inferiore
 
@@ -110,45 +114,47 @@ async def maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
                       change_pct, is_drop=True, previous_source=last.source)
 
 
-def _last_cross_source_alert_price(
-    session: Session, search: MonitoredSearch, new_snapshot: PriceSnapshot
-) -> float | None:
+def _last_cross_source_alert_price(session: Session, search: MonitoredSearch) -> float | None:
     """
-    Prezzo dell'ultimo alert cross-source inviato per questa ricerca, o None.
+    Livello anti-spam cross-source per questa ricerca, o None.
 
     AlertSent non registra il tipo di alert, quindi il percorso viene
-    ricostruito dai dati esistenti, senza nuove colonne: se per quello
-    snapshot scattava già l'alert ordinario stessa fonte (che ha precedenza),
-    non è un livello cross-source, anche se la rilevazione immediatamente
-    precedente era di un'altra fonte. Solo gli alert non ordinari con cambio
-    fonte rispetto alla rilevazione precedente contano come cross-source.
+    ricostruito dai dati esistenti, senza nuove colonne. Un alert conta come
+    cross-source solo se, per il suo snapshot:
+    - la rilevazione precedente era di una fonte diversa;
+    - non scattava già l'alert ordinario di ribasso stessa fonte (che ha
+      precedenza sull'eccezione);
+    - era soddisfatta la condizione cross-source (calo forte rispetto alla
+      rilevazione precedente oppure nuovo minimo storico): così anche righe
+      AlertSent precedenti a questa regola non fissano il livello se non
+      avrebbero qualificato l'eccezione.
+
+    Un rincaro stessa fonte non esclude l'alert: se la condizione
+    cross-source era soddisfatta, il livello resta valido anche se la
+    ricerca viene promossa in seguito (la classificazione non deve dipendere
+    dallo stato attuale di full_monitoring).
+
+    Si considerano tutti gli snapshot committati, anche successivi a quello
+    in valutazione (scritture concorrenti di altri processi), e si restituisce
+    il prezzo più basso tra gli alert cross-source qualificati: in sequenza
+    gli alert cross-source sono strettamente decrescenti, quindi il minimo
+    coincide con l'ultimo livello segnalato.
     """
     alerts = session.execute(
-        select(AlertSent)
-        .where(AlertSent.search_id == search.id)
-        .order_by(AlertSent.sent_at.desc(), AlertSent.id.desc())
+        select(AlertSent).where(AlertSent.search_id == search.id)
     ).scalars().all()
     if not alerts:
         return None
 
     snapshots = session.execute(
         select(PriceSnapshot)
-        .where(
-            PriceSnapshot.search_id == search.id,
-            or_(
-                PriceSnapshot.scraped_at < new_snapshot.scraped_at,
-                and_(
-                    PriceSnapshot.scraped_at == new_snapshot.scraped_at,
-                    PriceSnapshot.id < new_snapshot.id,
-                ),
-            ),
-        )
+        .where(PriceSnapshot.search_id == search.id)
         .order_by(PriceSnapshot.scraped_at.asc(), PriceSnapshot.id.asc())
     ).scalars().all()
     by_id = {s.id: s for s in snapshots}
     position = {s.id: i for i, s in enumerate(snapshots)}
-    full_monitoring = search.monitor_type == MonitorType.MANUAL or search.full_monitoring
 
+    levels = []
     for alert in alerts:
         snapshot = by_id.get(alert.price_snapshot_id)
         if snapshot is None:
@@ -156,11 +162,10 @@ def _last_cross_source_alert_price(
         idx = position[snapshot.id]
         if idx == 0:
             continue
-        if snapshots[idx - 1].source == snapshot.source:
+        previous = snapshots[idx - 1]
+        if previous.source == snapshot.source or previous.price_eur <= 0:
             continue
-        # Precedenza ordinaria: se rispetto all'ultimo prezzo precedente
-        # della stessa fonte scattava l'alert ordinario, questo alert non
-        # è cross-source e non deve fissare il livello anti-spam.
+        # Precedenza ordinaria di ribasso stessa fonte.
         same_source = next(
             (s for s in reversed(snapshots[:idx]) if s.source == snapshot.source),
             None,
@@ -170,12 +175,17 @@ def _last_cross_source_alert_price(
                 (snapshot.price_eur - same_source.price_eur)
                 / same_source.price_eur * 100
             )
-            if change_pct <= -PRICE_DROP_THRESHOLD_PCT:
+            if change_pct <= -PRICE_DROP_THRESHOLD_PCT + _THRESHOLD_EPSILON:
                 continue
-            if change_pct >= PRICE_RISE_THRESHOLD_PCT and full_monitoring:
-                continue
-        return snapshot.price_eur
-    return None
+        # Condizione cross-source al momento di quello snapshot.
+        change_pct = (snapshot.price_eur - previous.price_eur) / previous.price_eur * 100
+        is_strong_drop = change_pct <= -CROSS_SOURCE_DROP_THRESHOLD_PCT + _THRESHOLD_EPSILON
+        is_historic_low = snapshot.price_eur < min(
+            s.price_eur for s in snapshots[:idx]
+        )
+        if is_strong_drop or is_historic_low:
+            levels.append(snapshot.price_eur)
+    return min(levels) if levels else None
 
 
 async def _send_alert(session: Session, bot: Bot, search: MonitoredSearch,

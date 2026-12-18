@@ -243,3 +243,64 @@ def test_snapshot_after_new_one_is_not_used_as_baseline(session):
     snap = add_snapshot(session, search, "ryanair", 97.0, hours_ago=0)
     add_snapshot(session, search, "ryanair", 120.0, hours_ago=-1)
     run_alert(session, search, snap).send_message.assert_not_awaited()
+
+
+def test_cross_source_exact_20_pct_drop_at_float_boundary(session):
+    # 50.25 -> 40.20 e' esattamente -20%, ma in virgola mobile risulta
+    # -19.999999999999996: deve comunque qualificare l'eccezione.
+    search = make_search(session, MonitorType.AUTO_WEEKEND)
+    add_snapshot(session, search, "serpapi", 39.0, hours_ago=6)
+    add_snapshot(session, search, "ryanair", 50.25, hours_ago=3)
+    snap = add_snapshot(session, search, "serpapi", 40.20, hours_ago=0)
+    text = sent_text(run_alert(session, search, snap))
+    assert "Cambio fonte" in text
+
+
+def test_cross_source_suppression_uses_later_concurrent_alert(session):
+    # Un altro processo ha gia' segnalato cross-source a 78 con uno snapshot
+    # successivo: la valutazione ritardata dello snapshot a 80 deve essere
+    # soppressa, anche se la sua base di confronto resta quella precedente.
+    search = make_search(session, MonitorType.AUTO_WEEKEND)
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=9)
+    delayed = add_snapshot(session, search, "google_flights", 80.0, hours_ago=6)
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=3)
+    later = add_snapshot(session, search, "google_flights", 78.0, hours_ago=0)
+    sent_text(run_alert(session, search, later))
+
+    run_alert(session, search, delayed).send_message.assert_not_awaited()
+    assert session.query(AlertSent).count() == 1
+
+
+def test_cross_source_level_survives_promotion(session):
+    # Alert cross-source a 80 prima della promozione: dopo la promozione non
+    # deve essere riclassificato come rincaro ordinario stessa fonte.
+    search = make_search(session, MonitorType.AUTO_WEEKEND)
+    add_snapshot(session, search, "ryanair", 70.0, hours_ago=15)
+    add_snapshot(session, search, "google_flights", 120.0, hours_ago=12)
+    cross = add_snapshot(session, search, "ryanair", 80.0, hours_ago=9)
+    sent_text(run_alert(session, search, cross))
+
+    search.full_monitoring = True
+    session.commit()
+    ordinary = add_snapshot(session, search, "google_flights", 110.0, hours_ago=6)
+    sent_text(run_alert(session, search, ordinary))
+
+    snap = add_snapshot(session, search, "ryanair", 82.0, hours_ago=0)
+    run_alert(session, search, snap).send_message.assert_not_awaited()
+    assert session.query(AlertSent).count() == 2
+
+
+def test_legacy_alert_without_cross_source_eligibility_does_not_suppress(session):
+    # AlertSent precedente a questa regola per G94 (-6%, non minimo storico):
+    # non qualifica l'eccezione e non deve fissare il livello anti-spam.
+    search = make_search(session, MonitorType.AUTO_WEEKEND)
+    add_snapshot(session, search, "ryanair", 80.0, hours_ago=15)
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=12)
+    legacy = add_snapshot(session, search, "google_flights", 94.0, hours_ago=9)
+    session.add(AlertSent(search_id=search.id, price_snapshot_id=legacy.id))
+    session.commit()
+    add_snapshot(session, search, "ryanair", 130.0, hours_ago=6)
+    snap = add_snapshot(session, search, "google_flights", 100.0, hours_ago=0)
+    text = sent_text(run_alert(session, search, snap))
+    assert "Cambio fonte" in text
+    assert session.query(AlertSent).count() == 2
