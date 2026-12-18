@@ -26,12 +26,45 @@ from db import SessionLocal
 from models import MonitoredSearch, MonitorType, build_flight_key
 from calibration import _find_red_period
 from scrape_runner import ScrapeRunnerClosed, run_scrape
-from scrapers.google_flights import search_options, ScraperError
+from scrapers.google_flights import ScraperError
+from scrapers.ryanair import scrape_price as _ryanair_price
+from scrapers.serpapi import search_options as _serpapi_options
+from scrapers import FlightOption
 from diagnostics import diagnostic_context, emit_exception, new_id
 
 logger = logging.getLogger("flight_bot.bot")
 
 FLIGHT_KEY_PATTERN = re.compile(r"^[A-Z]{6}\d{4}$")  # es. PSACAG0491
+
+
+def search_options(origin, destination, departure_date, return_date=None,
+                   max_results=6):
+    """Opzioni /cerca: Ryanair prima, fallback SerpApi (decisione Alexander).
+
+    Vale per ogni tratta, PSA<->CAG inclusa: se Ryanair vende il volo
+    diretto si mostra quello (una opzione, la piu' economica del giorno);
+    se Ryanair non lo vende o la fonte fallisce (errore loggato, mai
+    mascherato) si passa a SerpApi, che copre anche le altre compagnie.
+    Google Flights non e' piu' usato da /cerca: resta fallback degli
+    automatici PSA<->CAG nello scheduler.
+    """
+    try:
+        result = _ryanair_price(origin, destination, departure_date,
+                                return_date, direct_only=True)
+    except ScraperError:
+        logger.warning(
+            "/cerca: fonte Ryanair non disponibile per %s->%s, provo SerpApi",
+            origin, destination, exc_info=True)
+        result = None
+    if result is not None:
+        return [FlightOption(
+            price_eur=result.price_eur,
+            departure_time=result.departure_time,
+            return_time=result.return_time,
+            airlines=["Ryanair"],
+        )]
+    return _serpapi_options(origin, destination, departure_date, return_date,
+                            max_results=max_results)
 
 
 async def monitora(update: Update, context: ContextTypes.DEFAULT_TYPE):

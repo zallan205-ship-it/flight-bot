@@ -113,6 +113,37 @@ class AlertSent(Base):
     sent_at = Column(DateTime, default=datetime.utcnow)
 
 
+class SerpApiQuotaUsage(Base):
+    """Contatore persistente richieste SerpApi per finestra (mese/ora).
+
+    Una riga per period_key ("2026-12" per il mese solare, "2026-12-18T15"
+    per l'ora): la prenotazione aggiorna la riga solo se sotto il tetto,
+    cosi' il conteggio sopravvive ai riavvii e non supera mai il limite
+    interno. La finestra mensile e' il mese solare: assunzione da
+    confermare con la finestra di reset effettiva del piano SerpApi.
+    """
+    __tablename__ = "serpapi_quota_usage"
+
+    id = Column(Integer, primary_key=True)
+    period_key = Column(String(16), unique=True, nullable=False)
+    request_count = Column(Integer, nullable=False, default=0)
+
+
+class SerpApiManualAttempt(Base):
+    """Ultimo tentativo SerpApi per monitoraggio manuale (max 1/giorno).
+
+    Tabella separata (creata da create_all) invece di una colonna nuova su
+    monitored_search: nessuna migrazione ALTER necessaria in produzione.
+    Conta i tentativi inviati, anche falliti.
+    """
+    __tablename__ = "serpapi_manual_attempt"
+
+    id = Column(Integer, primary_key=True)
+    search_id = Column(Integer, ForeignKey("monitored_search.id"),
+                       unique=True, nullable=False)
+    last_attempt_at = Column(DateTime, nullable=False)
+
+
 def build_flight_key(search: MonitoredSearch) -> str:
     """
     Genera la chiave leggibile univoca per un MonitoredSearch, es. "PSACAG0491".

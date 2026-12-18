@@ -527,42 +527,44 @@ class TestRealScraperChainOnlyNetworkMocked:
     al comportamento applicativo.
     """
 
-    def test_cerca_google_error_payload_gives_generic_message_and_detail_in_logs(self, caplog):
+    def test_cerca_serpapi_error_payload_gives_generic_message_and_detail_in_logs(self, caplog, monkeypatch):
+        # /cerca: Ryanair non vende la tratta, fallback SerpApi vero con
+        # solo rete mockata; errore API -> messaggio generico, dettaglio
+        # tecnico (kind) nei log, chiave mai esposta.
+        import config
+        import quota_manager
+        monkeypatch.setattr(config, "SERPAPI_KEY", "chiave-finta-di-test")
+        monkeypatch.setattr(quota_manager, "reserve_request",
+                            lambda *a, **k: None)
         update, context, reply = _update_and_context(ONE_WAY_ARGS)
-        diagnostic_logger = logging.getLogger("flight_bot.diagnostic")
-        # Il logger diagnostico non propaga al root: agganciamo caplog direttamente
-        # così possiamo verificarlo separatamente dai log applicativi.
-        diagnostic_logger.addHandler(caplog.handler)
-        with patch("scrapers.google_flights._client") as client, \
+        response = MagicMock()
+        response.status_code = 500
+        response.json.return_value = {"error": "internal boom"}
+        with patch.object(bot, "_ryanair_price", return_value=None), \
+             patch("scrapers.serpapi._client") as client, \
              caplog.at_level(logging.INFO, logger="flight_bot.bot"):
-            try:
-                client.get.return_value = _http_response(GOOGLE_ERROR_PAGE)
-                asyncio.run(bot.cerca(update, context))
-            finally:
-                diagnostic_logger.removeHandler(caplog.handler)
+            client.get.return_value = response
+            asyncio.run(bot.cerca(update, context))
 
         assert _texts(reply) == [SEARCHING_MESSAGE, GENERIC_ERROR_MESSAGE]
         user_text = "\n".join(_texts(reply)).lower()
-        assert "flightsnotfound" not in user_text and "errorhasstatus" not in user_text
-        diagnostic_records = [record for record in caplog.records
-                              if record.name == "flight_bot.diagnostic"]
-        anomalies = [record for record in diagnostic_records
-                     if record.diagnostic_fields.get("event") == "parse_anomaly"]
-        assert len(anomalies) == 1
-        assert anomalies[0].diagnostic_fields["exception_type"] == "FlightsNotFound"
-
+        assert "serpapi" not in user_text and "chiave-finta" not in user_text
         application_records = [record for record in caplog.records
                                if record.name == "flight_bot.bot"]
         assert len(application_records) == 1
         assert application_records[0].exc_info is not None
-        app_log_text = _application_log_text(caplog, "flight_bot.bot")
-        assert "FlightsNotFound" in app_log_text
-        assert "Traceback (most recent call last)" in app_log_text
-        assert "no flights found; received error" in app_log_text
+        assert application_records[0].exc_info[1].kind == "http"
+        assert "chiave-finta" not in _application_log_text(caplog, "flight_bot.bot")
 
-    def test_cerca_network_timeout_gives_generic_message(self, caplog):
+    def test_cerca_network_timeout_gives_generic_message(self, caplog, monkeypatch):
+        import config
+        import quota_manager
+        monkeypatch.setattr(config, "SERPAPI_KEY", "chiave-finta-di-test")
+        monkeypatch.setattr(quota_manager, "reserve_request",
+                            lambda *a, **k: None)
         update, context, reply = _update_and_context(ROUND_TRIP_ARGS)
-        with patch("scrapers.google_flights._client") as client, \
+        with patch.object(bot, "_ryanair_price", return_value=None), \
+             patch("scrapers.serpapi._client") as client, \
              caplog.at_level(logging.INFO, logger="flight_bot.bot"):
             client.get.side_effect = primp.TimeoutError("operation timed out")
             asyncio.run(bot.cerca(update, context))
