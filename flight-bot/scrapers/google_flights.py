@@ -212,10 +212,13 @@ class ScraperError(RuntimeError):
     """
 
     def __init__(self, message: str = "", *, status_code: int | None = None,
-                 timed_out: bool = False):
+                 timed_out: bool = False, consent_required: bool = False):
         super().__init__(message)
         self.status_code = status_code
         self.timed_out = timed_out
+        # True quando Google richiede una scelta di consenso: non è un
+        # errore temporaneo e non va ritentato né aggirato automaticamente.
+        self.consent_required = consent_required
 
 
 def _request(method: str, url: str, **kwargs):
@@ -300,55 +303,23 @@ def _response_text(response) -> str:
     return body
 
 
-def _submit_consent_form(consent_html: str) -> str:
-    """
-    Trova il modulo di accettazione nella pagina di consenso EU e lo invia via
-    POST, come farebbe un browser reale al click su "Accetta tutto". Ritorna
-    l'HTML della pagina risultante.
-    """
-    emit("consent_detected", stage="consent_parse")
-    consent_page = LexborHTMLParser(consent_html)
-    forms = consent_page.css("form")
-    if not forms:
-        emit("consent_anomaly", level=logging.WARNING, stage="consent_parse")
-        raise ScraperError(
-            "Pagina di consenso Google senza nessun <form>: struttura della "
-            "pagina cambiata rispetto a quella vista in fase di test."
-        )
-
-    modulo = None
-    for f in forms:
-        testo = f.text().lower()
-        if "accetta" in testo or "agree" in testo or "accept" in testo:
-            modulo = f
-            break
-    if modulo is None:
-        modulo = forms[0]
-
-    action = modulo.attributes.get("action")
-    if not action:
-        emit("consent_anomaly", level=logging.WARNING, stage="consent_parse")
-        raise ScraperError("Il modulo di consenso non ha un URL di invio (action).")
-    if action.startswith("/"):
-        action = "https://consent.google.com" + action
-
-    campi = {}
-    for inp in modulo.css("input"):
-        nome = inp.attributes.get("name")
-        if nome:
-            campi[nome] = inp.attributes.get("value", "")
-
-    response = _request("post", action, data=campi)
-    emit("consent_submitted", stage="consent_submit")
-    return _response_text(response)
-
 
 def _fetch_html(query) -> str:
     response = _request("get", GOOGLE_FLIGHTS_URL, params=query.params())
 
-    if "consent.google.com" in response.url:
+    if urlsplit(response.url).hostname == "consent.google.com":
+        # Pagina di consenso (oggi JS-driven, senza form HTML): la scelta
+        # spetta all'utente, non va simulata né aggirata. Leggiamo il body
+        # solo per la diagnostica strutturata, poi fermiamo la ricerca
+        # senza POST, senza retry e senza produrre prezzi falsi.
         emit("consent_redirect", stage="consent_detect")
-        return _submit_consent_form(_response_text(response))
+        _response_text(response)
+        emit("consent_required", level=logging.WARNING, stage="consent_detect")
+        raise ScraperError(
+            "Google richiede una scelta di consenso: ricerca interrotta "
+            "senza inviare alcuna accettazione automatica.",
+            consent_required=True,
+        )
 
     return _response_text(response)
 

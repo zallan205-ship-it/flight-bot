@@ -18,7 +18,6 @@ from scrapers.google_flights import (
     search_leg,
     scrape_price,
     search_options,
-    _submit_consent_form,
     _fetch_html,
     LegOption,
     HTTP_TIMEOUT_SECONDS,
@@ -771,216 +770,65 @@ class TestFlightsNotFound:
         assert excinfo.value.__cause__ is original
 
 
-class TestSubmitConsentForm:
-    """TEST 15: Verifica _submit_consent_form() con vari moduli."""
-    
-    @patch("scrapers.google_flights._client")
-    def test_submit_consent_form_with_accetta_text(self, mock_client_module):
-        """Form con testo 'Accetta' viene trovato e inviato"""
-        # Prepara HTML della pagina di consenso
-        consent_html = """
-        <html>
-            <form action="/consent_action" method="POST">
-                <button>Accetta tutto</button>
-                <input name="consent_choice" value="yes">
-            </form>
-        </html>
-        """
-        
-        # Mock del client.post
-        mock_post_response = Mock()
-        mock_post_response.text = "<html>risultato</html>"
-        mock_client_module.post.return_value = mock_post_response
-        
-        result = _submit_consent_form(consent_html)
-        
-        assert result == "<html>risultato</html>"
-        # Verifica che post sia stato chiamato
-        assert mock_client_module.post.called
-    
-    @patch("scrapers.google_flights._client")
-    def test_submit_consent_form_with_accept_text(self, mock_client_module):
-        """Form con testo 'Accept' viene trovato e inviato"""
-        consent_html = """
-        <html>
-            <form action="/consent_action" method="POST">
-                <button>Accept all cookies</button>
-                <input name="consent_choice" value="yes">
-            </form>
-        </html>
-        """
-        
-        mock_post_response = Mock()
-        mock_post_response.text = "<html>risultato</html>"
-        mock_client_module.post.return_value = mock_post_response
-        
-        result = _submit_consent_form(consent_html)
-        
-        assert result == "<html>risultato</html>"
-        assert mock_client_module.post.called
-    
-    @patch("scrapers.google_flights._client")
-    def test_submit_consent_form_with_agree_text(self, mock_client_module):
-        """Form con testo 'Agree' viene trovato e inviato"""
-        consent_html = """
-        <html>
-            <form action="/consent_action" method="POST">
-                <button>I agree to all terms</button>
-                <input name="consent_choice" value="yes">
-            </form>
-        </html>
-        """
-        
-        mock_post_response = Mock()
-        mock_post_response.text = "<html>risultato</html>"
-        mock_client_module.post.return_value = mock_post_response
-        
-        result = _submit_consent_form(consent_html)
-        
-        assert result == "<html>risultato</html>"
-        assert mock_client_module.post.called
-    
-    def test_submit_consent_form_no_forms_raises_error(self):
-        """Nessun form -> RuntimeError"""
-        consent_html = "<html><body>No forms here</body></html>"
-        
-        with pytest.raises(RuntimeError, match="Pagina di consenso Google senza nessun"):
-            _submit_consent_form(consent_html)
-    
-    @patch("scrapers.google_flights._client")
-    def test_submit_consent_form_no_action_raises_error(self, mock_client_module):
-        """Form senza action -> RuntimeError"""
-        consent_html = """
-        <html>
-            <form>
-                <button>Accetta</button>
-                <input name="consent_choice" value="yes">
-            </form>
-        </html>
-        """
-        
-        with pytest.raises(RuntimeError, match="non ha un URL di invio"):
-            _submit_consent_form(consent_html)
-    
-    @patch("scrapers.google_flights._client")
-    def test_submit_consent_form_relative_action_url(self, mock_client_module):
-        """Action relativa (/...) viene convertita in URL assoluto"""
-        consent_html = """
-        <html>
-            <form action="/consent_submit" method="POST">
-                <button>Accetta</button>
-                <input name="consent_choice" value="yes">
-            </form>
-        </html>
-        """
-        
-        mock_post_response = Mock()
-        mock_post_response.text = "<html>risultato</html>"
-        mock_client_module.post.return_value = mock_post_response
-        
-        result = _submit_consent_form(consent_html)
-        
-        # Verifica che l'URL sia stato costruito correttamente
-        calls = mock_client_module.post.call_args_list
-        assert len(calls) > 0
-        posted_url = calls[0][0][0]
-        assert posted_url == "https://consent.google.com/consent_submit"
+class TestFetchHtml:
+    """Pagina di consenso: stop pulito, nessun POST, nessun prezzo falso."""
 
-
-class TestSubmitConsentFormRealParsing:
-    """
-    TEST 15b: _submit_consent_form() eseguita per intero, con parsing HTML
-    reale (selectolax, la libreria usata dal codice di produzione). Si mocka
-    solo il POST di rete (primp.Client.post).
+    JS_CONSENT_HTML = """
+    <html><head><title>Consenso</title></head><body>
+      <script>AF_initDataCallback({});</script>
+      <button jsaction="x" jscontroller="y" jsname="z">Rifiuta tutto</button>
+      <button jsaction="x" jscontroller="y" jsname="z">Accetta tutto</button>
+    </body></html>
     """
 
-    CONSENT_HTML = """
+    FORM_CONSENT_HTML = """
     <html><body>
       <form action="/save" method="POST">
         <input type="hidden" name="gl" value="IT">
-        <input type="hidden" name="set_eom" value="true">
-        <input type="hidden" name="bl" value="boq_identityfrontenduiserver_REJECT">
-        <button type="submit">Rifiuta tutto</button>
-      </form>
-      <form action="/save" method="POST">
-        <input type="hidden" name="gl" value="IT">
-        <input type="hidden" name="m" value="0">
-        <input type="hidden" name="continue" value="https://www.google.com/travel/flights?hl=it">
-        <input type="hidden" name="set_eom" value="false">
-        <input type="hidden" name="bl" value="boq_identityfrontenduiserver_ACCEPT">
-        <input type="checkbox" name="remember" value="on">
-        <input type="text" name="empty_value_field">
-        <input type="submit" value="ignored: no name attribute">
         <button type="submit">Accetta tutto</button>
       </form>
     </body></html>
     """
 
-    def test_parses_accept_form_and_posts_its_fields(self):
-        with patch.object(primp.Client, "post") as mock_post:
-            mock_post.return_value = Mock(text="<html>risultati</html>")
-
-            result = _submit_consent_form(self.CONSENT_HTML)
-
-        assert result == "<html>risultati</html>"
-        mock_post.assert_called_once()
-        args, kwargs = mock_post.call_args
-
-        # action relativa risolta contro consent.google.com
-        assert args == ("https://consent.google.com/save",)
-
-        # Dati del form "Accetta" (non quelli del form "Rifiuta"): hidden +
-        # altri input con name; l'input senza name e' escluso, il value
-        # mancante diventa stringa vuota.
-        assert kwargs == {"timeout": HTTP_TIMEOUT_SECONDS, "data": {
-            "gl": "IT",
-            "m": "0",
-            "continue": "https://www.google.com/travel/flights?hl=it",
-            "set_eom": "false",
-            "bl": "boq_identityfrontenduiserver_ACCEPT",
-            "remember": "on",
-            "empty_value_field": "",
-        }}
-
-
-class TestFetchHtml:
-    """TEST 16: Verifica _fetch_html() con vari scenari."""
-    
     @patch("scrapers.google_flights._client")
-    @patch("scrapers.google_flights._submit_consent_form")
-    def test_fetch_html_normal_response(self, mock_consent, mock_client_module):
-        """Risposta normale -> restituisce direttamente HTML"""
+    def test_fetch_html_normal_response(self, mock_client_module):
         mock_response = Mock()
         mock_response.text = "<html>flights</html>"
         mock_response.url = "https://www.google.com/travel/flights"
+        mock_response.status_code = 200
         mock_client_module.get.return_value = mock_response
-        
         mock_query = Mock()
         mock_query.params.return_value = {}
-        
-        result = _fetch_html(mock_query)
-        
-        assert result == "<html>flights</html>"
-        assert not mock_consent.called
-    
+        assert _fetch_html(mock_query) == "<html>flights</html>"
+
     @patch("scrapers.google_flights._client")
-    @patch("scrapers.google_flights._submit_consent_form")
-    def test_fetch_html_consent_redirect(self, mock_consent, mock_client_module):
-        """URL contenente 'consent.google.com' -> chiama _submit_consent_form()"""
+    def test_fetch_html_js_consent_required_no_post(self, mock_client_module):
         mock_response = Mock()
-        mock_response.text = "<html>consent page</html>"
-        mock_response.url = "https://consent.google.com/consent"
+        mock_response.text = self.JS_CONSENT_HTML
+        mock_response.url = "https://consent.google.com/c/o?continue=x"
+        mock_response.status_code = 200
         mock_client_module.get.return_value = mock_response
-        
-        mock_consent.return_value = "<html>after consent</html>"
-        
         mock_query = Mock()
         mock_query.params.return_value = {}
-        
-        result = _fetch_html(mock_query)
-        
-        assert mock_consent.called
-        assert result == "<html>after consent</html>"
+        with pytest.raises(ScraperError) as excinfo:
+            _fetch_html(mock_query)
+        assert excinfo.value.consent_required is True
+        assert excinfo.value.timed_out is False
+        assert not mock_client_module.post.called
+
+    @patch("scrapers.google_flights._client")
+    def test_fetch_html_form_consent_also_not_submitted(self, mock_client_module):
+        mock_response = Mock()
+        mock_response.text = self.FORM_CONSENT_HTML
+        mock_response.url = "https://consent.google.com/consent"
+        mock_response.status_code = 200
+        mock_client_module.get.return_value = mock_response
+        mock_query = Mock()
+        mock_query.params.return_value = {}
+        with pytest.raises(ScraperError) as excinfo:
+            _fetch_html(mock_query)
+        assert excinfo.value.consent_required is True
+        assert not mock_client_module.post.called
 
 
 class TestBuildOneWayQuery:

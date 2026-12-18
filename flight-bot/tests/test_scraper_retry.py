@@ -204,9 +204,10 @@ class TestRetryClassification:
     """Quali errori si ritentano: solo dagli attributi strutturati di ScraperError."""
 
     RETRYABLE = ["timeout", "dns_timeout", "http_500", "http_502", "http_503", "http_504",
-                 "http_429", "body_timeout", "body_timeout_consent_post"]
+                 "http_429", "body_timeout"]
     NOT_RETRYABLE = ["http_403", "http_400", "http_404", "flights_not_found", "parser",
-                     "consent_no_form", "connect_error", "dns_error"]
+                     "consent_no_form", "body_timeout_consent_post", "consent_post_timeout",
+                     "connect_error", "dns_error"]
 
     @pytest.mark.parametrize("scenario", RETRYABLE)
     def test_temporary_errors_from_the_real_scraper_are_retryable(self, scenario):
@@ -216,13 +217,11 @@ class TestRetryClassification:
     def test_other_errors_from_the_real_scraper_are_not_retryable(self, scenario):
         assert scheduler._is_retryable(_real_scraper_error(scenario)) is False
 
-    def test_consent_post_timeout_is_classified_by_its_transport_error(self):
-        """
-        Interpretazione da confermare (vedi report): "consent error: no retry" vale per gli
-        errori STRUTTURALI del consenso (nessun form/action); un timeout nel POST del consenso
-        e' un timeout di trasporto.
-        """
-        assert scheduler._is_retryable(_real_scraper_error("consent_post_timeout")) is True
+    def test_consent_required_is_not_retryable(self):
+        """Consenso richiesto: nessun POST e nessun retry automatico."""
+        error = _real_scraper_error("consent_post_timeout")
+        assert error.consent_required is True
+        assert scheduler._is_retryable(error) is False
 
     @pytest.mark.parametrize("status,expected", [
         (429, True), (500, True), (501, True), (502, True), (503, True), (504, True), (599, True),
