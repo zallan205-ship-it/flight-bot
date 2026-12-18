@@ -31,7 +31,6 @@ from scrapers.google_flights import (
     parse as real_parse,
     _fetch_html,
     _request,
-    _submit_consent_form,
     scrape_price,
     search_leg,
     search_options,
@@ -187,12 +186,13 @@ class TestFetchHtmlNetworkAndHttpFailures:
     @patch("scrapers.google_flights._client")
     def test_consent_flow_emits_stages_without_url_or_body(self, mock_client, mock_emit):
         mock_client.get.return_value = _response(text=CONSENT_HTML, url=CONSENT_URL)
-        mock_client.post.return_value = _response(text="<html>results</html>")
-        assert _fetch_html(_query()) == "<html>results</html>"
+        with pytest.raises(ScraperError) as excinfo:
+            _fetch_html(_query())
+        assert excinfo.value.consent_required is True
+        assert not mock_client.post.called
         names = [call.args[0] for call in mock_emit.call_args_list]
         assert "consent_redirect" in names
-        assert "consent_detected" in names
-        assert "consent_submitted" in names
+        assert "consent_required" in names
         assert all("url" not in call.kwargs and "body" not in call.kwargs
                    for call in mock_emit.call_args_list)
 
@@ -247,62 +247,26 @@ class TestFetchHtmlNetworkAndHttpFailures:
 # ------------------------------------------------------------- 4. consenso ---
 
 class TestConsentTechnicalFailures:
+    """Consenso richiesto: stop pulito, nessun POST, nessun prezzo falso."""
 
     @patch("scrapers.google_flights._client")
-    def test_consent_post_network_error_is_not_masked(self, mock_client):
-        error = primp.TimeoutError("timed out")
+    def test_consent_required_is_not_masked(self, mock_client):
         mock_client.get.return_value = _response(text=CONSENT_HTML, url=CONSENT_URL)
-        mock_client.post.side_effect = error
-
         with pytest.raises(ScraperError) as excinfo:
             _fetch_html(_query())
-
-        assert excinfo.value.__cause__ is error
-
-    @patch("scrapers.google_flights._client")
-    def test_consent_post_http_error_is_not_masked(self, mock_client):
-        mock_client.get.return_value = _response(text=CONSENT_HTML, url=CONSENT_URL)
-        mock_client.post.return_value = _response(text="<html>errore</html>", status=500)
-
-        with pytest.raises(ScraperError) as excinfo:
-            _fetch_html(_query())
-
-        assert "500" in str(excinfo.value)
-
-    @pytest.mark.parametrize("html", [
-        "<html><body>nessun modulo qui</body></html>",
-        '<html><body><form><input type="hidden" name="a" value="b"></form></body></html>',
-    ], ids=["senza_form", "form_senza_action"])
-    @patch("scrapers.google_flights._client")
-    def test_consent_page_structure_change_is_scraper_error(self, mock_client, html):
-        with pytest.raises(ScraperError) as excinfo:
-            _submit_consent_form(html)
-
-        # Compatibilita': prima di ScraperError veniva sollevato RuntimeError.
-        assert isinstance(excinfo.value, RuntimeError)
+        assert excinfo.value.consent_required is True
+        assert excinfo.value.timed_out is False
+        assert excinfo.value.status_code is None
         mock_client.post.assert_not_called()
 
     @patch("scrapers.google_flights._client")
     def test_consent_failure_is_not_reported_as_no_flights(self, mock_client):
-        """Consenso fallito dentro search_leg: ScraperError, non [] ("nessun volo")."""
         mock_client.get.return_value = _response(text=CONSENT_HTML, url=CONSENT_URL)
-        mock_client.post.side_effect = primp.ConnectError("refused")
-
-        with pytest.raises(ScraperError):
+        with pytest.raises(ScraperError) as excinfo:
             search_leg("PSA", "CAG", DEPARTURE)
+        assert excinfo.value.consent_required is True
+        mock_client.post.assert_not_called()
 
-    @patch("scrapers.google_flights._client")
-    def test_consent_success_path_is_unchanged(self, mock_client):
-        mock_client.get.return_value = _response(text=CONSENT_HTML, url=CONSENT_URL)
-        mock_client.post.return_value = _response(text="<html>risultati</html>")
-
-        assert _fetch_html(_query()) == "<html>risultati</html>"
-        mock_client.post.assert_called_once_with(
-            "https://consent.google.com/save",
-            timeout=HTTP_TIMEOUT_SECONDS, data={"gl": "IT"})
-
-
-# -------------------------------------------------------------- 3. parser ----
 
 class TestParserFailures:
 
@@ -544,23 +508,12 @@ class TestHttpTimeoutIsApplied:
             GOOGLE_FLIGHTS_URL, timeout=30, params={})
 
     @patch("scrapers.google_flights._client")
-    def test_consent_form_post_has_timeout_30(self, mock_client):
-        mock_client.post.return_value = _response(text="<html>risultati</html>")
-
-        _submit_consent_form(CONSENT_HTML)
-
-        mock_client.post.assert_called_once_with(
-            "https://consent.google.com/save", timeout=30, data={"gl": "IT"})
-
-    @patch("scrapers.google_flights._client")
-    def test_consent_path_through_fetch_html_uses_timeout_on_both_requests(self, mock_client):
+    def test_consent_path_makes_no_post(self, mock_client):
         mock_client.get.return_value = _response(text=CONSENT_HTML, url=CONSENT_URL)
-        mock_client.post.return_value = _response(text="<html>risultati</html>")
-
-        _fetch_html(_query())
-
+        with pytest.raises(ScraperError):
+            _fetch_html(_query())
         assert mock_client.get.call_args.kwargs["timeout"] == 30
-        assert mock_client.post.call_args.kwargs["timeout"] == 30
+        mock_client.post.assert_not_called()
 
 
 class TestHttpTimeoutBecomesScraperError:
@@ -615,21 +568,9 @@ class TestHttpTimeoutBecomesScraperError:
             call()
 
     @patch("scrapers.google_flights._client")
-    def test_timeout_during_consent_post_is_scraper_error(self, mock_client):
-        error = primp.TimeoutError("operation timed out")
-        mock_client.post.side_effect = error
-
-        with pytest.raises(ScraperError) as excinfo:
-            _submit_consent_form(CONSENT_HTML)
-
-        assert excinfo.value.__cause__ is error
-        assert "POST" in str(excinfo.value)
-
-    @patch("scrapers.google_flights._client")
-    def test_timeout_during_consent_post_is_not_reported_as_no_flights(self, mock_client):
-        """GET ok ma redirect al consenso, POST in timeout: errore, non [] / None."""
+    def test_consent_required_is_not_reported_as_no_flights(self, mock_client):
+        """Redirect al consenso: errore consent_required, non [] / None."""
         mock_client.get.return_value = _response(text=CONSENT_HTML, url=CONSENT_URL)
-        mock_client.post.side_effect = primp.TimeoutError("operation timed out")
 
         with pytest.raises(ScraperError):
             search_leg("PSA", "CAG", DEPARTURE)
@@ -913,13 +854,12 @@ class TestScraperErrorStructuredAttributes:
         assert str(status) in str(excinfo.value)             # messaggio invariato
 
     @patch("scrapers.google_flights._client")
-    def test_consent_post_http_error_sets_status_code(self, mock_client):
-        mock_client.post.return_value = _response(text="<html>err</html>", status=500)
-
+    def test_consent_required_attributes(self, mock_client):
+        mock_client.get.return_value = _response(text=CONSENT_HTML, url=CONSENT_URL)
         with pytest.raises(ScraperError) as excinfo:
-            _submit_consent_form(CONSENT_HTML)
-
-        assert excinfo.value.status_code == 500
+            _fetch_html(_query())
+        assert excinfo.value.consent_required is True
+        assert excinfo.value.status_code is None
         assert excinfo.value.timed_out is False
 
     @patch("scrapers.google_flights._client")
@@ -1035,29 +975,13 @@ class TestBodyReadTimeout:
         assert excinfo.value.timed_out is True and excinfo.value.__cause__ is error
         mock_client.post.assert_not_called()                    # il form non e' stato nemmeno letto
 
-    @pytest.mark.parametrize("error", BODY_TIMEOUTS, ids=lambda e: type(e).__name__)
     @patch("scrapers.google_flights._client")
-    def test_timeout_while_reading_the_consent_post_response(self, mock_client, error):
-        mock_client.post.return_value = _LazyBodyResponse(error)
-
-        with pytest.raises(ScraperError) as excinfo:
-            _submit_consent_form(CONSENT_HTML)
-
-        assert excinfo.value.timed_out is True
-        assert excinfo.value.status_code is None
-        assert excinfo.value.__cause__ is error
-
-    @patch("scrapers.google_flights._client")
-    def test_consent_flow_end_to_end_reports_the_body_timeout(self, mock_client):
-        """GET -> redirect al consenso (corpo ok) -> POST la cui risposta va in timeout nel corpo."""
-        error = primp.TimeoutError("operation timed out")
+    def test_consent_flow_end_to_end_is_consent_required(self, mock_client):
         mock_client.get.return_value = _response(text=CONSENT_HTML, url=CONSENT_URL)
-        mock_client.post.return_value = _LazyBodyResponse(error)
-
         with pytest.raises(ScraperError) as excinfo:
             _fetch_html(_query())
-
-        assert excinfo.value.timed_out is True and excinfo.value.__cause__ is error
+        assert excinfo.value.consent_required is True
+        mock_client.post.assert_not_called()
 
     @pytest.mark.parametrize("call", [
         lambda: search_leg("PSA", "CAG", DEPARTURE),

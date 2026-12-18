@@ -21,7 +21,7 @@ _FALLBACK = "flight_bot diagnostic logging failed\n"
 _VALUES = {
     "event": {"http_transport_error", "http_status_error", "http_response", "response_read_error",
               "response_read", "response_anomaly", "consent_detected", "consent_anomaly",
-              "consent_submitted", "consent_redirect", "parse_anomaly", "parse_started",
+              "consent_submitted", "consent_redirect", "consent_required", "parse_anomaly", "parse_started",
               "parse_completed", "unexpected_scraper_exception", "unexpected_manual_search_exception",
               "unexpected_scheduler_exception", "capture_requested", "capture_saved",
               "capture_skipped_search_id", "capture_script_missing", "capture_too_large",
