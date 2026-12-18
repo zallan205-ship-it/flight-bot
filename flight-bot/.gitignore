@@ -9,6 +9,11 @@ __pycache__/
 venv/
 env/
 
+# Local configuration and secrets (never commit real credentials)
+.env
+.env.*
+!.env.example
+
 # Test and tooling
 .pytest_cache/
 .mypy_cache/
