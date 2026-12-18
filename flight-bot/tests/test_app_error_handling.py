@@ -572,7 +572,10 @@ class TestRealScraperChainOnlyNetworkMocked:
         assert _texts(reply) == [SEARCHING_MESSAGE, GENERIC_ERROR_MESSAGE]
         record = [r for r in caplog.records if r.name == "flight_bot.bot"][0]
         assert isinstance(record.exc_info[1], ScraperError)
-        assert isinstance(record.exc_info[1].__cause__, primp.TimeoutError)
+        # Catena soppressa di proposito: l'eccezione primp puo' contenere
+        # l'URL con la chiave SerpApi e non deve finire nei log.
+        assert record.exc_info[1].__cause__ is None
+        assert record.exc_info[1].kind == "timeout"
 
     def test_scheduler_cycle_survives_real_scraper_errors_without_data_or_alerts(self, caplog):
         session = MagicMock()

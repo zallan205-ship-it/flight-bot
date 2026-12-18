@@ -836,7 +836,7 @@ class TestAggregatedAdminAlert:
             _run_cycle(searches, {1: [error], 2: [error]}, bot=bot)
 
         text = bot.send_message.await_args.kwargs["text"]
-        assert text.startswith("⚠️ Scraper Google Flights")
+        assert text.startswith("⚠️ Scraper voli")
         assert "2 ricerche hanno fallito almeno 3 controlli consecutivi." in text
         assert "PSA → CAG (1)" in text and "CAG → PSA (1)" in text
         assert text.endswith("Il monitoraggio continua automaticamente.")

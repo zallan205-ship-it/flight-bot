@@ -39,7 +39,9 @@ def _reserve_one(session, period_key: str, limit: int) -> bool:
     riga non esiste la crea; in caso di creazione concorrente riprova
     l'UPDATE una volta.
     """
-    for _ in range(2):
+    if limit <= 0:
+        return False
+    for _ in range(3):
         updated = (
             session.query(SerpApiQuotaUsage)
             .filter(
@@ -54,13 +56,17 @@ def _reserve_one(session, period_key: str, limit: int) -> bool:
         )
         if updated:
             return True
-        exists = (
-            session.query(SerpApiQuotaUsage.id)
+        row = (
+            session.query(SerpApiQuotaUsage.request_count)
             .filter_by(period_key=period_key)
             .first()
         )
-        if exists:
-            return False  # riga presente ma gia' al tetto
+        if row is not None:
+            if row[0] >= limit:
+                return False  # riga presente e gia' al tetto
+            # Riga appena creata/committata da un'altra prenotazione con
+            # capacita' residua: l'UPDATE l'aveva mancata, riprova.
+            continue
         try:
             with session.begin_nested():
                 session.add(SerpApiQuotaUsage(period_key=period_key,

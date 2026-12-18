@@ -7,8 +7,9 @@ monitoraggi manuali su date specifiche, e avvisa quando il prezzo scende.
 Fonti prezzi (decisione 2026-12-18): weekend automatici PSA-CAG Ryanair
 con fallback Google Flights (`fast-flights`); `/cerca` Ryanair con
 fallback SerpApi; monitoraggi manuali su altre tratte SerpApi (piano
-gratuito, max 1 controllo/giorno per ricerca, tetto interno 200/250
-ricerche mese e 40/50 ora con contatore persistente). eDreams è stato scartato di
+gratuito da 250 ricerche/mese e 50/ora; il contatore persistente del bot
+applica tetti interni piu' prudenti, 200/mese e 40/ora, e lo scheduler
+limita i monitoraggi manuali a max 1 controllo/giorno per ricerca). eDreams è stato scartato di
 proposito: niente scraper dedicato integrato nel bot, dato che i prezzi
 Prime si scostano poco da Google Flights — il controllo va fatto a mano
 su eDreams quando arriva un alert.

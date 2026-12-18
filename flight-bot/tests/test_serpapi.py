@@ -200,6 +200,7 @@ class TestProvider:
         client = _mock_client(monkeypatch, [
             _Response(_payload(_item(120))),
             _Response(_payload(
+                _item(100, time="2026-12-27 12:00", stops=1),
                 _item(118, time="2026-12-27 20:10", token=None),
                 _item(130, time="2026-12-27 07:40", airline="Ryanair",
                       token=None))),
@@ -211,6 +212,81 @@ class TestProvider:
         assert client.get.call_count == 2
 
 
+    def test_http_error_status_before_body(self, monkeypatch, serpapi_env):
+        # 429 con body "nessun risultato": errore quota, non vuoto.
+        _mock_client(monkeypatch, [_Response(
+            {"error": "Google Flights hasn't returned any results"},
+            status=429)])
+        with pytest.raises(ScraperError) as exc:
+            serpapi.scrape_price("PSA", "CAG", DEP)
+        assert exc.value.kind == "quota"
+        # 500 con body non JSON: errore http, non parse.
+        serpapi._reset_cache()
+        _mock_client(monkeypatch, [_Response(ValueError("bad"), status=500)])
+        with pytest.raises(ScraperError) as exc:
+            serpapi.scrape_price("PSA", "CAG", DEP)
+        assert exc.value.kind == "http"
+
+    def test_malformed_payload_not_cached(self, monkeypatch, serpapi_env):
+        client = _mock_client(monkeypatch, [
+            _Response({"unexpected": True}),
+            _Response(_payload(_item(80))),
+        ])
+        with pytest.raises(ScraperError):
+            serpapi.scrape_price("PSA", "CAG", DEP)
+        assert serpapi.scrape_price("PSA", "CAG", DEP).price_eur == 80
+        assert client.get.call_count == 2
+
+    @pytest.mark.parametrize("payload", [
+        {"best_flights": {}, "other_flights": []},
+        {"best_flights": [{"price": 80, "flights": [
+            {"departure_airport": "PSA", "airline": "X"}]}],
+         "other_flights": []},
+        {"best_flights": [{"price": 10 ** 400, "flights": [
+            {"departure_airport": {"time": "2026-12-25 09:30"},
+             "airline": "X"}]}],
+         "other_flights": []},
+    ])
+    def test_malformed_fields_typed_error(self, monkeypatch, serpapi_env,
+                                          payload):
+        _mock_client(monkeypatch, [_Response(payload)])
+        with pytest.raises(ScraperError):
+            serpapi.scrape_price("PSA", "CAG", DEP)
+
+    def test_non_string_token_typed_error(self, monkeypatch, serpapi_env):
+        item = _item(120)
+        item["departure_token"] = {"unexpected": "object"}
+        _mock_client(monkeypatch, [_Response(_payload(item))])
+        with pytest.raises(ScraperError) as exc:
+            serpapi.scrape_price("PSA", "CAG", DEP, RET)
+        assert exc.value.kind == "unexpected_response"
+        assert exc.value.requests_sent == 1
+
+    def test_quota_store_failure_typed_no_http(self, monkeypatch):
+        monkeypatch.setattr(config, "SERPAPI_KEY", "chiave-finta-di-test")
+
+        def boom(*a, **k):
+            raise RuntimeError("db down, dettagli interni")
+        monkeypatch.setattr(quota_manager, "reserve_request", boom)
+        client = _mock_client(monkeypatch, AssertionError("HTTP vietata"))
+        with pytest.raises(ScraperError) as exc:
+            serpapi.scrape_price("PSA", "CAG", DEP)
+        assert exc.value.kind == "internal"
+        assert exc.value.requests_sent == 0
+        assert "dettagli interni" not in str(exc.value)
+        client.get.assert_not_called()
+
+    def test_transport_error_chain_has_no_key(self, monkeypatch, serpapi_env):
+        _mock_client(monkeypatch, [primp.ConnectError(
+            "connect failed https://serpapi.com/search?api_key=chiave-finta")])
+        with pytest.raises(ScraperError) as exc:
+            serpapi.scrape_price("PSA", "CAG", DEP)
+        assert exc.value.__cause__ is None
+        assert exc.value.__suppress_context__ is True
+        assert "chiave-finta" not in str(exc.value)
+        assert exc.value.requests_sent == 1
+
+
 class TestQuota:
     @pytest.fixture
     def session_factory(self, tmp_path):
@@ -220,8 +296,10 @@ class TestQuota:
 
     def test_reserve_counts_and_persists(self, session_factory):
         now = datetime(2026, 12, 18, 15, 30)
-        quota_manager.reserve_request(session_factory, now=now)
-        quota_manager.reserve_request(session_factory, now=now)
+        quota_manager.reserve_request(session_factory, now=now,
+                                      monthly_limit=200, hourly_limit=40)
+        quota_manager.reserve_request(session_factory, now=now,
+                                      monthly_limit=200, hourly_limit=40)
         assert quota_manager.usage(session_factory, now=now) == {
             "month": 2, "hour": 2}
 
@@ -247,6 +325,17 @@ class TestQuota:
                                       monthly_limit=200, hourly_limit=1)
         assert quota_manager.usage(session_factory, now=later) == {
             "month": 2, "hour": 1}
+
+    @pytest.mark.parametrize("monthly_limit,hourly_limit", [(0, 40), (200, 0)])
+    def test_zero_limit_blocks_first_request(self, session_factory,
+                                             monthly_limit, hourly_limit):
+        now = datetime(2026, 12, 18, 15, 30)
+        with pytest.raises(quota_manager.QuotaExceeded):
+            quota_manager.reserve_request(
+                session_factory, now=now, monthly_limit=monthly_limit,
+                hourly_limit=hourly_limit)
+        assert quota_manager.usage(session_factory, now=now) == {
+            "month": 0, "hour": 0}
 
 
 def _search(origin, destination, monitor_type):
@@ -319,6 +408,62 @@ class TestSourceSelection:
         assert retryable == []
         scrape.assert_not_called()
         assert scheduler._consecutive_failures == {}
+
+    def test_run_pass_claim_failure_isolated(self, monkeypatch):
+        bad = _search("PSA", "FCO", MonitorType.MANUAL)
+        good = _search("PSA", "CAG", MonitorType.MANUAL)
+        good.id = 2
+
+        def claim(search_id, **kwargs):
+            if search_id == bad.id:
+                raise RuntimeError("db down")
+            return True
+        monkeypatch.setattr(scheduler, "_claim_serpapi_daily_attempt", claim)
+        retryable = asyncio.run(scheduler._run_pass(
+            MagicMock(), MagicMock(), [bad, good]))
+        assert retryable == []
+
+    @pytest.mark.parametrize("requests_sent,released", [(0, True), (1, False)])
+    def test_run_pass_releases_slot_only_if_no_request_sent(
+            self, monkeypatch, requests_sent, released):
+        search = _search("PSA", "FCO", MonitorType.MANUAL)
+        monkeypatch.setattr(scheduler, "_claim_serpapi_daily_attempt",
+                            lambda *a, **k: True)
+        releases = []
+        monkeypatch.setattr(scheduler, "_release_serpapi_daily_attempt",
+                            lambda search_id: releases.append(search_id))
+        error = ScraperError("x", kind="quota", source="serpapi")
+        error.requests_sent = requests_sent
+        monkeypatch.setattr(scheduler, "scrape_serpapi",
+                            MagicMock(side_effect=error))
+        asyncio.run(scheduler._run_pass(MagicMock(), MagicMock(), [search]))
+        assert releases == ([search.id] if released else [])
+
+    def test_claim_release_restores_previous_day(self, tmp_path, monkeypatch):
+        engine = create_engine(f"sqlite:///{tmp_path / 'release.db'}")
+        Base.metadata.create_all(engine)
+        Session = sessionmaker(bind=engine, expire_on_commit=False)
+        monkeypatch.setattr(scheduler, "SessionLocal", Session)
+        from models import MonitoredSearch, SerpApiManualAttempt
+        with Session() as session:
+            row = MonitoredSearch(
+                origin="PSA", destination="FCO", departure_date=DEP,
+                return_date=RET, monitor_type=MonitorType.MANUAL,
+                telegram_topic_id=7, active=True)
+            session.add(row)
+            session.commit()
+            search_id = row.id
+        yesterday = datetime(2026, 12, 17, 9, 0)
+        today = datetime(2026, 12, 18, 9, 0)
+        assert _REAL_CLAIM(search_id, now=yesterday)
+        assert _REAL_CLAIM(search_id, now=today)
+        scheduler._release_serpapi_daily_attempt(search_id)
+        with Session() as session:
+            attempt = session.query(SerpApiManualAttempt).filter_by(
+                search_id=search_id).one()
+            assert attempt.last_attempt_at == yesterday
+        # Dopo il rilascio lo slot di oggi e' di nuovo reclamabile.
+        assert _REAL_CLAIM(search_id, now=today)
 
 
 class TestCercaFallback:

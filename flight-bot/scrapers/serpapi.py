@@ -16,14 +16,17 @@ cache (1h, chiave = tutti i parametri) non consumano quota.
 
 Errori: None/[] solo per risposta valida senza voli. Tutto il resto e'
 ScraperError con kind strutturato (config/auth/quota/http/timeout/
-transport/parse/unexpected_response) e source="serpapi": lo scheduler
+transport/parse/unexpected_response/internal) e source="serpapi": lo
+scheduler
 non ritenta mai gli errori SerpApi (niente retry indiscriminato su
 429/quota, e un retry consumerebbe altra quota). La chiave non finisce
 mai in messaggi, log o URL registrati.
 """
 from __future__ import annotations
 
+import functools
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass
@@ -50,6 +53,27 @@ _cache_lock = threading.Lock()
 # Serializza le richieste identiche in corso: la seconda aspetta e poi
 # trova la risposta in cache (0 quota) invece di duplicare la chiamata.
 _fetch_lock = threading.Lock()
+# Richieste HTTP effettivamente inviate dal thread corrente: permette allo
+# scheduler di sapere se un errore e' avvenuto prima di qualsiasi invio
+# (slot giornaliero da rilasciare) o dopo (tentativo consumato).
+_request_state = threading.local()
+
+
+def _requests_sent() -> int:
+    return getattr(_request_state, "sent", 0)
+
+
+def _track_requests_sent(func):
+    """Annota su ScraperError quante richieste sono partite nella chiamata."""
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        start = _requests_sent()
+        try:
+            return func(*args, **kwargs)
+        except ScraperError as error:
+            error.requests_sent = _requests_sent() - start
+            raise
+    return wrapper
 
 
 def _reset_cache() -> None:
@@ -132,9 +156,18 @@ def _fetch(params: dict) -> dict:
             quota_manager.reserve_request()
         except quota_manager.QuotaExceeded as exc:
             emit("serpapi_quota_exceeded", stage="scrape")
-            raise _error(str(exc), kind="quota") from exc
+            raise _error(str(exc), kind="quota") from None
+        except Exception as exc:
+            # DB quota irraggiungibile: nessuna richiesta inviata, errore
+            # tipizzato senza dettagli interni verso log/Telegram.
+            emit("serpapi_quota_store_error", stage="scrape")
+            raise _error(
+                "Contatore quota SerpApi non raggiungibile "
+                f"({type(exc).__name__}): nessuna chiamata effettuata.",
+                kind="internal") from None
 
         emit("serpapi_request", stage="scrape")
+        _request_state.sent = _requests_sent() + 1
         try:
             response = _client.get(
                 SEARCH_URL,
@@ -147,9 +180,17 @@ def _fetch(params: dict) -> dict:
                 f"Richiesta SerpApi fallita ({type(exc).__name__})",
                 kind="timeout" if is_timeout else "transport",
                 timed_out=is_timeout,
-            ) from exc
+                # from None: la catena originale puo' contenere l'URL con
+                # la chiave SerpApi e non deve finire nei log.
+            ) from None
 
         status = getattr(response, "status_code", None)
+        if isinstance(status, int) and not 200 <= status < 300:
+            # Stato prima del body: un 429 con body "nessun risultato" o
+            # non JSON resta un errore, mai un vuoto da mettere in cache.
+            raise _error(
+                f"SerpApi ha risposto con errore HTTP {status}",
+                kind=_classify_api_error("", status), status_code=status)
         try:
             payload = response.json()
         except Exception as exc:
@@ -157,7 +198,7 @@ def _fetch(params: dict) -> dict:
                 f"Risposta SerpApi non JSON ({type(exc).__name__})",
                 kind="parse",
                 status_code=status if isinstance(status, int) else None,
-            ) from exc
+            ) from None
         if not isinstance(payload, dict):
             raise _error("Risposta SerpApi inattesa (non un oggetto JSON)",
                          kind="unexpected_response",
@@ -178,11 +219,9 @@ def _fetch(params: dict) -> dict:
                         message, status if isinstance(status, int) else None),
                     status_code=status if isinstance(status, int) else None,
                 )
-        elif isinstance(status, int) and status >= 400:
-            raise _error(
-                f"SerpApi ha risposto con errore HTTP {status}",
-                kind=_classify_api_error("", status), status_code=status)
-
+        # Solo risposte validate in cache: un payload malformato non deve
+        # avvelenare la cache per un'ora. Il filtro orari resta locale.
+        _parse_options(payload)
         with _cache_lock:
             _cache[cache_key] = (time.monotonic(), payload)
         return payload
@@ -197,9 +236,14 @@ def _parse_options(payload: dict) -> list[_Option]:
     """
     raw_items = []
     for key in ("best_flights", "other_flights"):
-        value = payload.get(key)
-        if isinstance(value, list):
-            raw_items.extend(value)
+        if key not in payload:
+            continue
+        value = payload[key]
+        if not isinstance(value, list):
+            raise _error(
+                f"Risposta SerpApi con {key} non lista",
+                kind="unexpected_response")
+        raw_items.extend(value)
     if not raw_items:
         if "best_flights" not in payload and "other_flights" not in payload:
             raise _error(
@@ -213,11 +257,19 @@ def _parse_options(payload: dict) -> list[_Option]:
             continue
         price = item.get("price")
         segments = item.get("flights")
-        if not isinstance(price, (int, float)) or not isinstance(segments, list) \
-                or not segments:
+        if isinstance(price, bool) or not isinstance(price, (int, float)) \
+                or not isinstance(segments, list) or not segments:
+            continue
+        try:
+            price_eur = float(price)
+        except OverflowError:
+            continue
+        if not math.isfinite(price_eur):
             continue
         first = segments[0] if isinstance(segments[0], dict) else {}
-        departure = first.get("departure_airport") or {}
+        departure = first.get("departure_airport")
+        if not isinstance(departure, dict):
+            continue
         time_text = str(departure.get("time") or "")
         # Formato atteso "2026-12-25 09:30".
         try:
@@ -229,12 +281,13 @@ def _parse_options(payload: dict) -> list[_Option]:
             str(seg.get("airline")) for seg in segments
             if isinstance(seg, dict) and seg.get("airline")
         })
+        token = item.get("departure_token")
         options.append(_Option(
-            price_eur=float(price),
+            price_eur=price_eur,
             departure_time=departure_time,
             airlines=airlines,
             stops=len(segments) - 1,
-            departure_token=item.get("departure_token"),
+            departure_token=token if isinstance(token, str) and token else None,
         ))
     if not options:
         raise _error(
@@ -290,6 +343,7 @@ def _round_trip(origin, destination, departure_date, return_date,
     return chosen, returns
 
 
+@_track_requests_sent
 def scrape_price(origin: str, destination: str, departure_date: datetime,
                  return_date: datetime | None = None, *,
                  earliest_departure_hour: int | None = None,
@@ -332,6 +386,7 @@ def scrape_price(origin: str, destination: str, departure_date: datetime,
         return_time=best_return.departure_time)
 
 
+@_track_requests_sent
 def search_options(origin: str, destination: str, departure_date: datetime,
                    return_date: datetime | None = None,
                    max_results: int = 6) -> list[FlightOption]:
