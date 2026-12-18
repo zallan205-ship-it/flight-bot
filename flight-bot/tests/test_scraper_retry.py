@@ -376,6 +376,7 @@ def _run_cycle(searches, outcomes, *, bot=None, jitter=1.0, session=None, events
          patch.object(scheduler, "Bot", return_value=bot), \
          patch.object(scheduler, "_sleep", new=fake_sleep), \
          patch.object(scheduler.random, "uniform", return_value=jitter), \
+         patch.object(scheduler, "scrape_ryanair", return_value=None), \
          patch.object(scheduler, "scrape_google", side_effect=scrape), \
          patch.object(scheduler, "maybe_send_alert", price_alert):
         asyncio.run(scheduler.run_scraping_cycle())
@@ -956,7 +957,8 @@ class TestDatabaseSession:
         with patch.object(scheduler, "SessionLocal", Session), \
              patch.object(scheduler, "Bot", return_value=_bot()), \
              patch.object(scheduler, "_sleep", new=fake_sleep), \
-             patch.object(scheduler, "scrape_google", side_effect=scrape), \
+             patch.object(scheduler, "scrape_ryanair", return_value=None), \
+         patch.object(scheduler, "scrape_google", side_effect=scrape), \
              patch.object(scheduler, "maybe_send_alert", AsyncMock()):
             asyncio.run(scheduler.run_scraping_cycle())
 
@@ -990,7 +992,8 @@ class TestDatabaseSession:
             with patch.object(scheduler, "SessionLocal", Session), \
                  patch.object(scheduler, "Bot", return_value=bot), \
                  patch.object(scheduler, "_sleep", new=AsyncMock()), \
-                 patch.object(scheduler, "scrape_google", side_effect=scrape), \
+                 patch.object(scheduler, "scrape_ryanair", return_value=None), \
+         patch.object(scheduler, "scrape_google", side_effect=scrape), \
                  patch.object(scheduler, "maybe_send_alert", AsyncMock()):
                 asyncio.run(scheduler.run_scraping_cycle())
 
@@ -1032,7 +1035,8 @@ class TestEventLoopStaysResponsive:
                  patch.object(scheduler, "Bot"), \
                  patch.object(scheduler, "_sleep", new=cooperative_wait), \
                  patch.object(scheduler.random, "uniform", return_value=1.0), \
-                 patch.object(scheduler, "scrape_google", side_effect=scrape), \
+                 patch.object(scheduler, "scrape_ryanair", return_value=None), \
+         patch.object(scheduler, "scrape_google", side_effect=scrape), \
                  patch.object(scheduler, "maybe_send_alert", AsyncMock()):
                 await scheduler.run_scraping_cycle()
             task.cancel()
@@ -1069,6 +1073,7 @@ def _run_cycle_real_scraper(searches, client):
          patch.object(scheduler, "Bot", return_value=bot), \
          patch.object(scheduler, "_sleep", new=fake_sleep), \
          patch.object(scheduler.random, "uniform", return_value=1.0), \
+         patch.object(scheduler, "scrape_ryanair", return_value=None), \
          patch("scrapers.google_flights._client", client), \
          patch.object(scheduler, "maybe_send_alert", price_alert):
         asyncio.run(scheduler.run_scraping_cycle())
@@ -1336,6 +1341,7 @@ def _real_cycle(Session, engine, ids, script, *, in_use=None, price_alert=None, 
     patches = [patch.object(scheduler, "SessionLocal", Session),
                patch.object(scheduler, "Bot", return_value=bot or _bot()),
                patch.object(scheduler, "_sleep", new=fake_sleep),
+               patch.object(scheduler, "scrape_ryanair", return_value=None),
                patch.object(scheduler, "scrape_google", side_effect=scrape)]
     if price_alert is not None:
         patches.append(patch.object(scheduler, "maybe_send_alert", price_alert))

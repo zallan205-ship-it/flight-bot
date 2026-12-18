@@ -31,6 +31,7 @@ from db import SessionLocal
 from models import MonitoredSearch, PriceSnapshot, MonitorType, build_flight_key
 from scrape_runner import run_scrape
 from scrapers.google_flights import scrape_price as scrape_google, ScraperError
+from scrapers.ryanair import scrape_price as scrape_ryanair
 from alerts import maybe_send_alert
 from calibration import recalibrate, _find_red_period
 from diagnostics import diagnostic_context, emit_exception, new_id
@@ -242,6 +243,22 @@ def _recover_session(session) -> None:
         logger.exception("Rollback della sessione dopo un errore di salvataggio fallito")
 
 
+def _scrape_with_fallback(origin, destination, departure_date, return_date, **kwargs):
+    """Ryanair diretta prima (calendario mensile, poche richieste); se la
+    tratta/data non e' venduta da Ryanair o la fonte fallisce, Google Flights.
+    L'errore Ryanair non viene mascherato: viene loggato e solo allora si
+    prova la fonte generale."""
+    try:
+        result = scrape_ryanair(origin, destination, departure_date, return_date, **kwargs)
+    except ScraperError:
+        logger.warning("Fonte Ryanair non disponibile per %s->%s, provo Google Flights",
+                       origin, destination, exc_info=True)
+        result = None
+    if result is not None:
+        return result
+    return scrape_google(origin, destination, departure_date, return_date, **kwargs)
+
+
 async def _scrape_search(session, search: MonitoredSearch):
     """
     UNA chiamata allo scraper per la ricerca (puo' sollevare ScraperError).
@@ -274,7 +291,7 @@ async def _scrape_search(session, search: MonitoredSearch):
 
     # La chiamata e' sincrona e bloccante (rete): fuori dall'event loop, una alla volta.
     return await run_scrape(
-        scrape_google,
+        _scrape_with_fallback,
         origin, destination,
         departure_date, return_date,
         earliest_departure_hour=earliest_departure_hour,
@@ -294,7 +311,7 @@ async def _store_result(session, bot: Bot, search: MonitoredSearch, result) -> N
 
     snapshot = PriceSnapshot(
         search_id=search.id,
-        source="google_flights",
+        source=result.source,
         price_eur=result.price_eur,
         days_before_departure=(search.departure_date - datetime.now()).days,
         departure_time=result.departure_time,
