@@ -213,3 +213,33 @@ def test_ordinary_alert_does_not_block_cross_source_exception(session):
     snap = add_snapshot(session, search, "serpapi", 70.0, hours_ago=0)
     text = sent_text(run_alert(session, search, snap))
     assert "Cambio fonte" in text
+
+
+def test_cross_source_level_ignores_ordinary_alert_after_source_change(session):
+    # Sequenza con fonti alternate: l'alert ordinario Ryanair a 80 segue una
+    # rilevazione Google, ma non deve fissare il livello cross-source (85),
+    # altrimenti sopprimerebbe il successivo alert Google a 82.
+    search = make_search(session, MonitorType.AUTO_WEEKEND)
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=15)
+    cross = add_snapshot(session, search, "google_flights", 85.0, hours_ago=12)
+    sent_text(run_alert(session, search, cross))
+
+    ordinary = add_snapshot(session, search, "ryanair", 80.0, hours_ago=9)
+    text = sent_text(run_alert(session, search, ordinary))
+    assert "Cambio fonte" not in text
+
+    add_snapshot(session, search, "ryanair", 110.0, hours_ago=6)
+    snap = add_snapshot(session, search, "google_flights", 82.0, hours_ago=0)
+    text = sent_text(run_alert(session, search, snap))
+    assert "Cambio fonte" in text
+    assert session.query(AlertSent).count() == 3
+
+
+def test_snapshot_after_new_one_is_not_used_as_baseline(session):
+    # Una rilevazione successiva alla nuova (scrittura concorrente) non deve
+    # diventare la base di confronto: 97 vs precedente Ryanair 100 e' -3%.
+    search = make_search(session)
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=3)
+    snap = add_snapshot(session, search, "ryanair", 97.0, hours_ago=0)
+    add_snapshot(session, search, "ryanair", 120.0, hours_ago=-1)
+    run_alert(session, search, snap).send_message.assert_not_awaited()
