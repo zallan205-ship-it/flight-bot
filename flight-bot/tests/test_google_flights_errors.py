@@ -1077,6 +1077,23 @@ class TestConsentCooldown:
         assert _fetch_html(_query()) == EMPTY_RESULTS_PAGE
         assert mock_client.get.call_count == 2
 
+    @patch("scrapers.google_flights._client")
+    def test_cooldown_armed_even_if_consent_body_read_times_out(self, mock_client):
+        # Il cooldown parte prima della lettura del body: anche se quella
+        # va in timeout, la ricerca successiva non rifà la richiesta HTTP.
+        resp = _response(url=CONSENT_URL)
+        type(resp).text = property(
+            lambda self: (_ for _ in ()).throw(
+                primp.TimeoutError("operation timed out")))
+        mock_client.get.return_value = resp
+        with pytest.raises(ScraperError) as first:
+            _fetch_html(_query())
+        assert first.value.timed_out is True
+        with pytest.raises(ScraperError) as second:
+            _fetch_html(_query())
+        assert second.value.consent_required is True
+        assert mock_client.get.call_count == 1
+
     @patch("scrapers.google_flights.emit")
     @patch("scrapers.google_flights._client")
     def test_cooldown_emits_diagnostic(self, mock_client, mock_emit):
@@ -1103,6 +1120,16 @@ class TestUnexpectedResponse:
         assert excinfo.value.kind == "unexpected_response"
         assert excinfo.value.status_code is None
         assert excinfo.value.timed_out is False
+
+    @patch("scrapers.google_flights._fetch_html")
+    def test_no_marker_parser_failure_is_unexpected_response(self, mock_fetch):
+        # Parser vero su pagina senza marker: solleva AttributeError, che
+        # deve diventare unexpected_response (non parse), causa preservata.
+        mock_fetch.return_value = UNUSABLE_PAGE
+        with pytest.raises(ScraperError) as excinfo:
+            search_leg("PSA", "CAG", DEPARTURE)
+        assert excinfo.value.kind == "unexpected_response"
+        assert excinfo.value.__cause__ is not None
 
     @patch("scrapers.google_flights.parse")
     @patch("scrapers.google_flights._fetch_html")

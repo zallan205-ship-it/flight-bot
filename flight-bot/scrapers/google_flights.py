@@ -369,9 +369,12 @@ def _fetch_html(query) -> str:
         # solo per la diagnostica strutturata, poi fermiamo la ricerca
         # senza POST, senza retry e senza produrre prezzi falsi.
         emit("consent_redirect", stage="consent_detect")
+        # Cooldown armato PRIMA di leggere il body: se la lettura va in
+        # timeout, il cooldown resta comunque attivo e la prossima
+        # ricerca non riscarica la pagina di consenso.
+        _start_consent_cooldown()
         _response_text(response)
         emit("consent_required", level=logging.WARNING, stage="consent_detect")
-        _start_consent_cooldown()
         raise ScraperError(
             "Google richiede una scelta di consenso: ricerca interrotta "
             "senza inviare alcuna accettazione automatica.",
@@ -424,6 +427,7 @@ def search_leg(origin: str, destination: str, date: datetime,
     """
     query = _build_one_way_query(origin, destination, date, earliest_hour, latest_hour)
 
+    has_marker = None
     try:
         html = _fetch_html(query)
         _capture_search_script(html)
@@ -460,9 +464,12 @@ def search_leg(origin: str, destination: str, date: datetime,
         raise
     except Exception as exc:
         emit_exception("unexpected_scraper_exception", exc, stage="parse_or_fetch")
+        # Pagina senza marker che il parser non riesce nemmeno a leggere:
+        # è una risposta inattesa, non un errore di parsing di una pagina
+        # valida. Entrambi i kind restano non ritentabili.
         raise ScraperError(
             f"Analisi della pagina Google Flights fallita ({type(exc).__name__})",
-            kind="parse",
+            kind="unexpected_response" if has_marker is False else "parse",
         ) from exc
 
     opzioni = []

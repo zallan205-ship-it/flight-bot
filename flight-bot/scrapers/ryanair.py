@@ -14,6 +14,7 @@ import time
 from datetime import datetime
 
 from primp import Client, PrimpError
+from primp import TimeoutError as PrimpTimeoutError
 
 from diagnostics import emit
 from scrapers import ScrapedPrice
@@ -49,11 +50,16 @@ def _fetch_month(origin: str, destination: str, month: str) -> dict[str, dict]:
         response.raise_for_status()
         payload = response.json()
     except PrimpError as exc:
+        # Timeout (incluso DNS) riconosciuto prima degli altri errori di
+        # trasporto, come nel percorso Google: kind="timeout".
+        is_timeout = isinstance(exc, PrimpTimeoutError)
+        status = getattr(exc, "status_code", None)
         raise ScraperError(
             f"Richiesta tariffe Ryanair fallita ({type(exc).__name__})",
-            status_code=getattr(exc, "status_code", None)
-            if isinstance(getattr(exc, "status_code", None), int) else None,
-            kind="http" if isinstance(getattr(exc, "status_code", None), int)
+            status_code=status if isinstance(status, int) else None,
+            timed_out=is_timeout,
+            kind="timeout" if is_timeout
+            else "http" if isinstance(status, int)
             else "transport",
         ) from exc
     except Exception as exc:
