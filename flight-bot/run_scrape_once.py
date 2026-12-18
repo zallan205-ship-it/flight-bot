@@ -16,7 +16,7 @@ import logging
 from datetime import datetime
 
 from db import SessionLocal
-from models import MonitoredSearch
+from models import MonitoredSearch, MonitorType
 from scrapers.google_flights import scrape_price as scrape_google
 from alerts import maybe_send_alert
 from telegram import Bot
@@ -25,6 +25,19 @@ from config import TELEGRAM_BOT_TOKEN
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
 LIMITE = 3  # numero di monitoraggi da testare. Metti a None per farli tutti.
+
+
+def scrape_filters(search):
+    """Filtri di scraping allineati al ciclo automatico (scheduler).
+
+    Nessun filtro orario per nessun monitoraggio; i soli voli diretti sono
+    richiesti soltanto per i weekend automatici, come in scheduler.py.
+    """
+    return {
+        "earliest_departure_hour": None,
+        "earliest_return_hour": None,
+        "direct_only": search.monitor_type == MonitorType.AUTO_WEEKEND,
+    }
 
 
 async def main():
@@ -41,17 +54,11 @@ async def main():
             print(f"- {search.flight_key}: {search.origin} -> {search.destination}, "
                   f"andata {search.departure_date:%d/%m/%Y}...")
 
-            # Come nel ciclo automatico: nessun filtro orario, nemmeno per i
-            # weekend automatici.
-            earliest_departure_hour = None
-            earliest_return_hour = None
-
             try:
                 result = scrape_google(
                     search.origin, search.destination,
                     search.departure_date, search.return_date,
-                    earliest_departure_hour=earliest_departure_hour,
-                    earliest_return_hour=earliest_return_hour,
+                    **scrape_filters(search),
                 )
             except Exception as e:
                 print(f"  ERRORE: {e}")
