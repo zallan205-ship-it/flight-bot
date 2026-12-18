@@ -47,7 +47,7 @@ def _fresh_scrape_runner(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _reset_scheduler_failure_state():
+def _reset_scheduler_failure_state(monkeypatch):
     """
     Lo stato dei fallimenti consecutivi dello scheduler e' a livello di modulo (in memoria):
     senza reset filtrerebbe da un test all'altro e farebbe scattare l'alert amministrativo
@@ -60,6 +60,11 @@ def _reset_scheduler_failure_state():
             module._consecutive_failures.clear()
             module._admin_alert_sent = False
     _clear()
+    # Nessun test deve chiamare davvero Ryanair: la fonte primaria e'
+    # disattivata di default, i test dedicati la mockano esplicitamente.
+    module = sys.modules.get("scheduler")
+    if module is not None:
+        monkeypatch.setattr(module, "scrape_ryanair", lambda *a, **k: None)
     yield
     _clear()
 
