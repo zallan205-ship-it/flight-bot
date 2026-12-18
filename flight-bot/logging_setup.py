@@ -12,9 +12,10 @@ in due modi indipendenti:
 """
 import logging
 import re
+import traceback
 
 _TELEGRAM_URL_RE = re.compile(r"(api\.telegram\.org/bot)[^/\s'\"]+")
-_TELEGRAM_TOKEN_RE = re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b")
+_TELEGRAM_TOKEN_RE = re.compile(r"\d{6,}:[A-Za-z0-9_-]{20,}")
 REDACTED = "[REDACTED]"
 
 
@@ -58,8 +59,12 @@ class SecretRedactionFilter(logging.Filter):
                 seen.add(id(exc))
                 exc.args = _redact_value(exc.args)
                 exc = exc.__cause__ or exc.__context__
-            if record.exc_text:
-                record.exc_text = redact_secrets(record.exc_text)
+            # Anche un __str__ personalizzato dell'eccezione potrebbe
+            # contenere il token fuori da args: il traceback formattato
+            # viene redatto e riusato dal formatter.
+            record.exc_text = redact_secrets(
+                "".join(traceback.format_exception(*record.exc_info))
+            )
         elif record.exc_text:
             record.exc_text = redact_secrets(record.exc_text)
         if record.stack_info:

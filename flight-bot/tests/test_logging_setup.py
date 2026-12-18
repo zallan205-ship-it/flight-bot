@@ -29,6 +29,10 @@ def test_redact_bare_token():
     assert FAKE_TOKEN not in redact_secrets(f"token={FAKE_TOKEN}")
 
 
+def test_redact_token_surrounded_by_underscores():
+    assert FAKE_TOKEN not in redact_secrets(f"_{FAKE_TOKEN}_")
+
+
 def test_normal_message_unchanged():
     message = "Ricerca PSA->CAG completata: 42 EUR, 3 risultati"
     assert redact_secrets(message) == message
@@ -52,6 +56,19 @@ def test_token_redacted_in_exception():
     output = stream.getvalue()
     assert FAKE_TOKEN not in output
     assert "RuntimeError" in output
+
+
+def test_token_redacted_in_custom_exception_str():
+    class LeakyError(Exception):
+        def __str__(self):
+            return f"fallito verso {FAKE_URL}"
+
+    logger, stream = _capture()
+    try:
+        raise LeakyError()
+    except LeakyError:
+        logger.exception("errore Telegram")
+    assert FAKE_TOKEN not in stream.getvalue()
 
 
 def test_configure_logging_limits_http_loggers():
