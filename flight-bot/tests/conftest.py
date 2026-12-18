@@ -65,6 +65,11 @@ def _reset_scheduler_failure_state(monkeypatch):
     module = sys.modules.get("scheduler")
     if module is not None:
         monkeypatch.setattr(module, "scrape_ryanair", lambda *a, **k: None)
+        # Idem SerpApi: nessuna chiamata reale, gate giornaliero sempre
+        # aperto salvo nei test dedicati che lo mockano esplicitamente.
+        monkeypatch.setattr(module, "scrape_serpapi", lambda *a, **k: None)
+        monkeypatch.setattr(module, "_claim_serpapi_daily_attempt",
+                            lambda *a, **k: True)
     yield
     _clear()
 
@@ -76,6 +81,18 @@ def _reset_consent_cooldown():
         module = sys.modules.get("scrapers.google_flights")
         if module is not None:
             module._reset_consent_cooldown()
+    _clear()
+    yield
+    _clear()
+
+
+@pytest.fixture(autouse=True)
+def _reset_serpapi_cache():
+    """La cache SerpApi e' stato di modulo: azzerarla tra un test e l'altro."""
+    def _clear():
+        module = sys.modules.get("scrapers.serpapi")
+        if module is not None:
+            module._reset_cache()
     _clear()
     yield
     _clear()

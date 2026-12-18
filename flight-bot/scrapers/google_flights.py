@@ -248,7 +248,7 @@ class ScraperError(RuntimeError):
 
     def __init__(self, message: str = "", *, status_code: int | None = None,
                  timed_out: bool = False, consent_required: bool = False,
-                 kind: str | None = None):
+                 kind: str | None = None, source: str | None = None):
         super().__init__(message)
         self.status_code = status_code
         self.timed_out = timed_out
@@ -265,6 +265,10 @@ class ScraperError(RuntimeError):
             else:
                 kind = "unknown"
         self.kind = kind
+        # Fonte che ha sollevato l'errore ("serpapi" per il provider
+        # SerpApi): la policy retry dello scheduler la usa per non
+        # ritentare mai richieste che consumano quota.
+        self.source = source
 
 
 def _request(method: str, url: str, **kwargs):

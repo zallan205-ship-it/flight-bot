@@ -4,8 +4,12 @@ Bot Telegram che monitora i prezzi dei voli Pisa-Cagliari/Cagliari-Pisa nei
 weekend (partenza sabato sera, ritorno domenica sera) più eventuali
 monitoraggi manuali su date specifiche, e avvisa quando il prezzo scende.
 
-Fonte prezzi: solo Google Flights, tramite la libreria `fast-flights`
-(https://github.com/AWeirdDev/fast-flights). eDreams è stato scartato di
+Fonti prezzi (decisione 2026-12-18): weekend automatici PSA-CAG Ryanair
+con fallback Google Flights (`fast-flights`); `/cerca` Ryanair con
+fallback SerpApi; monitoraggi manuali su altre tratte SerpApi (piano
+gratuito da 250 ricerche/mese e 50/ora; il contatore persistente del bot
+applica tetti interni piu' prudenti, 200/mese e 40/ora, e lo scheduler
+limita i monitoraggi manuali a max 1 controllo/giorno per ricerca). eDreams è stato scartato di
 proposito: niente scraper dedicato integrato nel bot, dato che i prezzi
 Prime si scostano poco da Google Flights — il controllo va fatto a mano
 su eDreams quando arriva un alert.
@@ -18,6 +22,9 @@ models.py         # schema DB (SQLAlchemy)
 db.py              # connessione/sessione DB
 scrapers/
   google_flights.py  # basato su fast-flights, verificato (vedi sotto)
+  ryanair.py         # calendario tariffe mensile Ryanair
+  serpapi.py         # motore Google Flights via SerpApi (quota protetta)
+quota_manager.py     # contatore persistente quota SerpApi
 calibration.py    # auto-calibrazione finestra ottimale d'acquisto periodi rossi
 alerts.py           # valutazione ribassi + invio messaggi Telegram
 scheduler.py       # job periodici (generazione weekend, scraping, calibrazione)
@@ -36,6 +43,10 @@ main.py             # entry point
    - `DATABASE_URL`: connection string Postgres del provider cloud scelto
      (Supabase, Neon e Railway hanno tutti un tier gratuito sufficiente
      per iniziare — nessuno è stato ancora scelto, da decidere)
+   - `SERPAPI_KEY`: chiave SerpApi (opzionale; senza, la fonte SerpApi
+     è disabilitata con errore di configurazione e nessuna chiamata).
+     Opzionali `SERPAPI_MONTHLY_LIMIT` (default 200) e
+     `SERPAPI_HOURLY_LIMIT` (default 40)
 3. `python main.py`
 
 ### Acquisizione diagnostica temporanea Google Flights

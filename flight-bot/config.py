@@ -25,6 +25,15 @@ TOPIC_MANUAL = int(os.environ["TOPIC_MANUAL"])
 
 DATABASE_URL = os.environ["DATABASE_URL"]  # es. postgresql://user:pass@host:5432/flightbot
 
+# SerpApi (fonte per /cerca in fallback e monitoraggi manuali altre tratte).
+# Chiave OPZIONALE: se assente il provider solleva un errore di configurazione
+# chiaro e non fa nessuna chiamata. Mai stampare il valore.
+SERPAPI_KEY = os.environ.get("SERPAPI_KEY") or None
+# Tetti interni prudenziali sotto il piano gratuito (250/mese, 50/ora):
+# 200 ricerche/mese lasciano una riserva di 50 non usata automaticamente.
+SERPAPI_MONTHLY_LIMIT = int(os.environ.get("SERPAPI_MONTHLY_LIMIT", "200"))
+SERPAPI_HOURLY_LIMIT = int(os.environ.get("SERPAPI_HOURLY_LIMIT", "40"))
+
 # --- Rotte monitorate in automatico ------------------------------------------------
 
 AUTO_ROUTES = [

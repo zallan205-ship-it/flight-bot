@@ -28,10 +28,12 @@ from config import (
     SCRAPE_INTERVAL_MINUTES_AUTO, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
 )
 from db import SessionLocal
-from models import MonitoredSearch, PriceSnapshot, MonitorType, build_flight_key
+from models import (MonitoredSearch, PriceSnapshot, MonitorType,
+                    SerpApiManualAttempt, build_flight_key)
 from scrape_runner import run_scrape
 from scrapers.google_flights import scrape_price as scrape_google, ScraperError
 from scrapers.ryanair import scrape_price as scrape_ryanair
+from scrapers.serpapi import scrape_price as scrape_serpapi
 from alerts import maybe_send_alert
 from calibration import recalibrate, _find_red_period
 from diagnostics import diagnostic_context, emit_exception, new_id
@@ -129,7 +131,13 @@ def _is_retryable(error: ScraperError) -> bool:
 
     Usa solo gli attributi strutturati di ScraperError (`timed_out`, `status_code`):
     non guarda il testo del messaggio ne' i dettagli della libreria HTTP.
+
+    Eccezione: gli errori SerpApi non si ritentano MAI (429/quota inclusi):
+    ogni retry consumerebbe altra quota del piano gratuito e violerebbe
+    il limite di 1 controllo al giorno per monitoraggio manuale.
     """
+    if getattr(error, "source", None) == "serpapi":
+        return False
     if error.timed_out:
         return True
     status = error.status_code
@@ -177,7 +185,7 @@ def _admin_alert_text(chronic: list[MonitoredSearch]) -> str:
     if len(routes) > ADMIN_ALERT_MAX_ROUTES:
         shown += f" e altre {len(routes) - ADMIN_ALERT_MAX_ROUTES} rotte"
     return (
-        "⚠️ Scraper Google Flights\n\n"
+        "⚠️ Scraper voli\n\n"
         f"{subject} almeno {ADMIN_ALERT_FAILURE_THRESHOLD} controlli consecutivi.\n"
         f"Rotte: {shown}.\n\n"
         "Il monitoraggio continua automaticamente."
@@ -259,6 +267,101 @@ def _scrape_with_fallback(origin, destination, departure_date, return_date, **kw
     return scrape_google(origin, destination, departure_date, return_date, **kwargs)
 
 
+def _is_psa_cag(origin: str, destination: str) -> bool:
+    return {origin, destination} == {"PSA", "CAG"}
+
+
+def _uses_serpapi(search: MonitoredSearch) -> bool:
+    """Selezione fonte decisa da Alexander (2026-12-18).
+
+    - Weekend automatici PSA<->CAG: Ryanair -> Google, MAI SerpApi.
+    - Monitoraggi manuali PSA<->CAG: Ryanair -> Google come gli
+      automatici (SerpApi su questa tratta solo da /cerca).
+    - Monitoraggi manuali altre tratte: SerpApi, max 1 controllo/giorno.
+    """
+    return (search.monitor_type == MonitorType.MANUAL
+            and not _is_psa_cag(search.origin, search.destination))
+
+
+# Ultimo claim giornaliero per ricerca: (istante claim, valore precedente).
+# Serve a rilasciare lo slot se SerpApi non invia nessuna richiesta
+# (chiave assente, tetto quota, DB quota irraggiungibile): in quel caso
+# il controllo di oggi non e' avvenuto e va riprovato piu' tardi.
+_serpapi_claims: dict[int, tuple[datetime, datetime | None]] = {}
+
+
+def _claim_serpapi_daily_attempt(search_id: int,
+                                 now: datetime | None = None) -> bool:
+    """True se il controllo SerpApi di oggi puo' partire (e lo registra).
+
+    Stato persistente su DB: conta i tentativi inviati, anche falliti,
+    e sopravvive ai riavvii. Giorno = giorno solare locale. Il claim e'
+    un UPDATE condizionato (o INSERT se la riga manca): due claim
+    concorrenti non possono entrambi vincere lo slot di oggi.
+    """
+    now = now or datetime.now()
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    session = SessionLocal()
+    try:
+        attempt = session.query(SerpApiManualAttempt).filter_by(
+            search_id=search_id).first()
+        previous = attempt.last_attempt_at if attempt is not None else None
+        if previous is not None and previous >= day_start:
+            return False
+        if attempt is None:
+            from sqlalchemy.exc import IntegrityError
+            try:
+                with session.begin_nested():
+                    session.add(SerpApiManualAttempt(
+                        search_id=search_id, last_attempt_at=now))
+                    session.flush()
+            except IntegrityError:
+                return False  # creato da un altro claim concorrente
+        else:
+            updated = (
+                session.query(SerpApiManualAttempt)
+                .filter(
+                    SerpApiManualAttempt.search_id == search_id,
+                    SerpApiManualAttempt.last_attempt_at < day_start,
+                )
+                .update({SerpApiManualAttempt.last_attempt_at: now},
+                        synchronize_session=False)
+            )
+            if not updated:
+                session.rollback()
+                return False
+        session.commit()
+        _serpapi_claims[search_id] = (now, previous)
+        return True
+    finally:
+        session.close()
+
+
+def _release_serpapi_daily_attempt(search_id: int) -> None:
+    """Rilascia lo slot di oggi: nessuna richiesta SerpApi e' partita.
+
+    Ripristina il valore precedente al claim (o cancella la riga se il
+    claim l'aveva creata), solo se la riga porta ancora il nostro claim.
+    """
+    claim = _serpapi_claims.pop(search_id, None)
+    if claim is None:
+        return
+    claimed_at, previous = claim
+    session = SessionLocal()
+    try:
+        attempt = session.query(SerpApiManualAttempt).filter_by(
+            search_id=search_id).first()
+        if attempt is None or attempt.last_attempt_at != claimed_at:
+            return
+        if previous is None:
+            session.delete(attempt)
+        else:
+            attempt.last_attempt_at = previous
+        session.commit()
+    finally:
+        session.close()
+
+
 async def _scrape_search(session, search: MonitoredSearch):
     """
     UNA chiamata allo scraper per la ricerca (puo' sollevare ScraperError).
@@ -287,11 +390,12 @@ async def _scrape_search(session, search: MonitoredSearch):
     # puo' durare decine di secondi, non deve tenere occupata una connessione DB.
     origin, destination = search.origin, search.destination
     departure_date, return_date = search.departure_date, search.return_date
+    use_serpapi = _uses_serpapi(search)
     _release_connection(session)
 
     # La chiamata e' sincrona e bloccante (rete): fuori dall'event loop, una alla volta.
     return await run_scrape(
-        _scrape_with_fallback,
+        scrape_serpapi if use_serpapi else _scrape_with_fallback,
         origin, destination,
         departure_date, return_date,
         earliest_departure_hour=earliest_departure_hour,
@@ -356,8 +460,36 @@ async def _run_pass(session, bot: Bot, searches: list[MonitoredSearch], *, cycle
         )
         with context:
             try:
+                if _uses_serpapi(search):
+                    try:
+                        claimed = _claim_serpapi_daily_attempt(search.id)
+                    except Exception:
+                        # Claim fallito (DB): isola il fallimento a questa
+                        # ricerca, le altre proseguono nel ciclo.
+                        logger.exception(
+                            "Claim giornaliero SerpApi fallito per "
+                            "search_id=%s: salto questo controllo",
+                            search.id)
+                        continue
+                    if not claimed:
+                        # Gia' controllata oggi via SerpApi: salto senza
+                        # errore e senza azzerare la serie di fallimenti
+                        # (non e' un controllo).
+                        logger.info(
+                            "Monitoraggio manuale %s gia' controllato oggi "
+                            "via SerpApi: salto", search.flight_key)
+                        continue
                 result = await _scrape_search(session, search)
             except ScraperError as error:
+                if getattr(error, "requests_sent", None) == 0:
+                    # Nessuna richiesta SerpApi partita (config/quota/DB
+                    # quota): lo slot giornaliero non e' consumato.
+                    try:
+                        _release_serpapi_daily_attempt(search.id)
+                    except Exception:
+                        logger.exception(
+                            "Rilascio slot giornaliero SerpApi fallito per "
+                            "search_id=%s", search.id)
                 # Errore tecnico dello scraper: NON e' "nessun volo". Nessuno snapshot e
                 # nessun alert di prezzo per questa ricerca.
                 if _is_retryable(error):
