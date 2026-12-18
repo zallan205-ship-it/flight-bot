@@ -84,6 +84,20 @@ def test_network_error_is_scraper_error():
             ryanair.scrape_price("PSA", "CAG", datetime(2027, 2, 6))
 
 
+@pytest.mark.parametrize("error", [
+    __import__("primp").TimeoutError("operation timed out"),
+    __import__("primp").DNSTimeoutError("dns timed out"),
+])
+def test_timeout_is_classified_as_timeout(error):
+    client = Mock()
+    client.get.side_effect = error
+    with patch.object(ryanair, "_client", client):
+        with pytest.raises(ScraperError) as excinfo:
+            ryanair.scrape_price("PSA", "CAG", datetime(2027, 2, 6))
+    assert excinfo.value.kind == "timeout"
+    assert excinfo.value.timed_out is True
+
+
 def test_scheduler_falls_back_to_google():
     import scheduler
     google_result = Mock(source="google_flights")
