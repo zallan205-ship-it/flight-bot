@@ -4,10 +4,25 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from telegram import Bot
 
-from config import PRICE_DROP_THRESHOLD_PCT, PRICE_RISE_THRESHOLD_PCT, TELEGRAM_CHAT_ID
+from config import (
+    CROSS_SOURCE_DROP_THRESHOLD_PCT,
+    PRICE_DROP_THRESHOLD_PCT,
+    PRICE_RISE_THRESHOLD_PCT,
+    TELEGRAM_CHAT_ID,
+)
 from models import MonitoredSearch, PriceSnapshot, AlertSent, MonitorType
 from calibration import get_optimal_window
 from baseline import get_baseline, PriceTier
+
+SOURCE_LABELS = {
+    "google_flights": "Google Flights",
+    "ryanair": "Ryanair",
+    "serpapi": "SerpApi",
+}
+
+
+def _source_label(source: str) -> str:
+    return SOURCE_LABELS.get(source, source)
 
 
 async def maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
@@ -15,48 +30,119 @@ async def maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
     """
     Da chiamare subito dopo aver salvato un nuovo PriceSnapshot.
 
+    Confronto ordinario: SOLO con l'ultimo prezzo precedente della STESSA
+    fonte (decisioni Alexander 2026-12-18). Fonti diverse possono prezzare
+    in modo non confrontabile (tariffe, bagagli, arrotondamenti): confrontarle
+    a ogni rilevazione genererebbe alert falsi. Se per questa fonte non esiste
+    ancora un prezzo precedente, nessun alert ordinario: il primo prezzo di
+    una fonte non genera alert.
+
     Ribassi: sempre segnalati (su qualunque monitoraggio), se il calo rispetto
-    all'ultimo prezzo noto per QUESTO volo specifico è almeno PRICE_DROP_THRESHOLD_PCT.
+    all'ultimo prezzo della stessa fonte è almeno PRICE_DROP_THRESHOLD_PCT.
 
     Rincari: segnalati SOLO se il monitoraggio è manuale, oppure se un volo
     automatico è stato "promosso" con /monitora <chiave> (search.full_monitoring).
     Sui weekend automatici non promossi, i rincari non generano mai un messaggio:
     con ~100 weekend monitorati in parallelo, le normali fluttuazioni di prezzo
     settimana su settimana diventerebbero rumore, non segnale utile.
+
+    Eccezione cross-source: se la fonte del nuovo prezzo è diversa da quella
+    dell'ultima rilevazione precedente e il calo è forte (almeno
+    CROSS_SOURCE_DROP_THRESHOLD_PCT rispetto all'ultima rilevazione, oppure
+    nuovo minimo storico della ricerca), l'alert parte comunque dichiarando
+    cambio fonte e confronto indicativo. Anti-spam: l'eccezione non si ripete
+    per lo stesso livello di prezzo (vedi _last_cross_source_alert_price).
     """
-    previous_snapshot = session.execute(
+    previous_snapshots = session.execute(
         select(PriceSnapshot)
         .where(
             PriceSnapshot.search_id == search.id,
             PriceSnapshot.id != new_snapshot.id,
         )
-        .order_by(PriceSnapshot.scraped_at.desc())
-    ).scalars().first()
+        .order_by(PriceSnapshot.scraped_at.desc(), PriceSnapshot.id.desc())
+    ).scalars().all()
 
-    if previous_snapshot is None:
+    if not previous_snapshots:
         return  # primo prezzo mai visto per questa ricerca: nessun confronto possibile
-
-    previous_price = previous_snapshot.price_eur
-    if previous_price <= 0:
-        return
-
-    change_pct = (new_snapshot.price_eur - previous_price) / previous_price * 100
-
-    is_drop = change_pct <= -PRICE_DROP_THRESHOLD_PCT
-    is_rise = change_pct >= PRICE_RISE_THRESHOLD_PCT
 
     full_monitoring = search.monitor_type == MonitorType.MANUAL or search.full_monitoring
 
-    if is_drop:
-        await _send_alert(session, bot, search, new_snapshot, previous_price, change_pct, is_drop=True)
-    elif is_rise and full_monitoring:
-        await _send_alert(session, bot, search, new_snapshot, previous_price, change_pct, is_drop=False)
+    same_source = next(
+        (s for s in previous_snapshots if s.source == new_snapshot.source), None
+    )
+    if same_source is not None and same_source.price_eur > 0:
+        change_pct = (new_snapshot.price_eur - same_source.price_eur) / same_source.price_eur * 100
+        if change_pct <= -PRICE_DROP_THRESHOLD_PCT:
+            await _send_alert(session, bot, search, new_snapshot,
+                              same_source.price_eur, change_pct, is_drop=True)
+            return
+        if change_pct >= PRICE_RISE_THRESHOLD_PCT and full_monitoring:
+            await _send_alert(session, bot, search, new_snapshot,
+                              same_source.price_eur, change_pct, is_drop=False)
+            return
+
+    # Eccezione cross-source: solo ribassi forti da una fonte diversa
+    # dall'ultima rilevazione precedente.
+    last = previous_snapshots[0]
+    if last.source == new_snapshot.source or last.price_eur <= 0:
+        return
+
+    change_pct = (new_snapshot.price_eur - last.price_eur) / last.price_eur * 100
+    is_strong_drop = change_pct <= -CROSS_SOURCE_DROP_THRESHOLD_PCT
+    is_historic_low = new_snapshot.price_eur < min(s.price_eur for s in previous_snapshots)
+    if not (is_strong_drop or is_historic_low):
+        return
+
+    last_cross_price = _last_cross_source_alert_price(session, search)
+    if last_cross_price is not None and last_cross_price <= new_snapshot.price_eur:
+        return  # già segnalato un calo cross-source a un prezzo uguale o inferiore
+
+    await _send_alert(session, bot, search, new_snapshot, last.price_eur,
+                      change_pct, is_drop=True, previous_source=last.source)
+
+
+def _last_cross_source_alert_price(session: Session, search: MonitoredSearch) -> float | None:
+    """
+    Prezzo dell'ultimo alert cross-source inviato per questa ricerca, o None.
+
+    AlertSent non registra il tipo di alert: un alert è cross-source se lo
+    snapshot a cui è legato ha una fonte diversa dallo snapshot precedente
+    della stessa ricerca. Ricostruito dai dati esistenti, senza nuove colonne.
+    """
+    alerts = session.execute(
+        select(AlertSent)
+        .where(AlertSent.search_id == search.id)
+        .order_by(AlertSent.sent_at.desc(), AlertSent.id.desc())
+    ).scalars().all()
+    if not alerts:
+        return None
+
+    snapshots = session.execute(
+        select(PriceSnapshot)
+        .where(PriceSnapshot.search_id == search.id)
+        .order_by(PriceSnapshot.scraped_at.asc(), PriceSnapshot.id.asc())
+    ).scalars().all()
+    by_id = {s.id: s for s in snapshots}
+    position = {s.id: i for i, s in enumerate(snapshots)}
+
+    for alert in alerts:
+        snapshot = by_id.get(alert.price_snapshot_id)
+        if snapshot is None:
+            continue
+        idx = position[snapshot.id]
+        if idx == 0:
+            continue
+        if snapshots[idx - 1].source != snapshot.source:
+            return snapshot.price_eur
+    return None
 
 
 async def _send_alert(session: Session, bot: Bot, search: MonitoredSearch,
                        snapshot: PriceSnapshot, previous_price: float,
-                       change_pct: float, is_drop: bool) -> None:
-    message = _build_alert_message(session, search, snapshot, previous_price, change_pct, is_drop)
+                       change_pct: float, is_drop: bool,
+                       previous_source: str | None = None) -> None:
+    message = _build_alert_message(session, search, snapshot, previous_price,
+                                   change_pct, is_drop, previous_source)
 
     await bot.send_message(
         chat_id=TELEGRAM_CHAT_ID,
@@ -70,7 +156,8 @@ async def _send_alert(session: Session, bot: Bot, search: MonitoredSearch,
 
 
 def _build_alert_message(session: Session, search: MonitoredSearch, snapshot: PriceSnapshot,
-                          previous_price: float, change_pct: float, is_drop: bool) -> str:
+                          previous_price: float, change_pct: float, is_drop: bool,
+                          previous_source: str | None = None) -> str:
     dep = search.departure_date.strftime("%d/%m/%Y")
     dep_time = f" {snapshot.departure_time}" if snapshot.departure_time else ""
     ret = search.return_date.strftime("%d/%m/%Y") if search.return_date else None
@@ -84,7 +171,15 @@ def _build_alert_message(session: Session, search: MonitoredSearch, snapshot: Pr
         f"Andata: {dep}{dep_time}" + (f" · Ritorno: {ret}{ret_time}" if ret else ""),
         f"Nuovo prezzo: <b>{snapshot.price_eur:.0f}€</b> "
         f"(era {previous_price:.0f}€, {change_pct:+.0f}%)",
+        f"Fonte: {_source_label(snapshot.source)}",
     ]
+
+    if previous_source is not None:
+        lines.append(
+            f"⚠️ Cambio fonte: prezzo da {_source_label(snapshot.source)}, "
+            f"precedente da {_source_label(previous_source)} — confronto "
+            f"indicativo tra fonti diverse."
+        )
 
     lines.append(_baseline_note(session, search, snapshot))
 
