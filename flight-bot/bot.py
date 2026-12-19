@@ -639,24 +639,28 @@ async def soglie(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = [arg.strip().lower() for arg in (context.args or [])]
     session = SessionLocal()
     try:
-        try:
-            thresholds = load_thresholds(session)
-        except ValueError as error:
-            logger.exception("Configurazione soglie non valida su DB")
-            await update.message.reply_text(f"⚠️ {error}")
-            return
-
-        if not args:
-            await update.message.reply_text(
-                f"{format_thresholds(thresholds)}\n\n{SOGLIE_USAGE}")
-            return
-
+        # Reset prima del caricamento: una riga non valida su DB (solo
+        # da modifica manuale) blocca gli alert, e il reset deve poterla
+        # cancellare per ripristinare i default (CodeRabbit PR #18).
         if args in (["reset"], ["ripristina"], ["default"]):
             thresholds = reset_thresholds(session)
             session.commit()
             await update.message.reply_text(
                 "Soglie ripristinate ai default.\n\n"
                 f"{format_thresholds(thresholds)}")
+            return
+
+        try:
+            thresholds = load_thresholds(session)
+        except ValueError as error:
+            logger.exception("Configurazione soglie non valida su DB")
+            await update.message.reply_text(
+                f"⚠️ {error}\nUsa /soglie reset per ripristinare i default.")
+            return
+
+        if not args:
+            await update.message.reply_text(
+                f"{format_thresholds(thresholds)}\n\n{SOGLIE_USAGE}")
             return
 
         if len(args) != 2:

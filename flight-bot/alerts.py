@@ -22,7 +22,14 @@ from baseline import get_baseline, PriceTier
 
 # Tolleranza per i confronti di soglia inclusivi: un calo esatto del 20%
 # (es. 50.25 -> 40.20) in virgola mobile può risultare -19.999999999999996.
+# Con soglie configurabili minuscole la tolleranza va ridotta sotto la
+# soglia stessa, altrimenti un confronto potrebbe scattare nella
+# direzione sbagliata (osservazione CodeRabbit PR #18).
 _THRESHOLD_EPSILON = 1e-9
+
+
+def _epsilon(threshold_pct: float) -> float:
+    return min(_THRESHOLD_EPSILON, threshold_pct / 2)
 
 SOURCE_LABELS = {
     "google_flights": "Google Flights",
@@ -201,11 +208,11 @@ async def _maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
     )
     if same_source is not None and same_source.price_eur > 0:
         change_pct = (new_snapshot.price_eur - same_source.price_eur) / same_source.price_eur * 100
-        if change_pct <= -thresholds.drop_pct + _THRESHOLD_EPSILON:
+        if change_pct < 0 and change_pct <= -thresholds.drop_pct + _epsilon(thresholds.drop_pct):
             await _send_alert(session, bot, search, new_snapshot,
                               same_source.price_eur, change_pct, is_drop=True)
             return
-        if change_pct >= thresholds.rise_pct - _THRESHOLD_EPSILON and full_monitoring:
+        if change_pct > 0 and change_pct >= thresholds.rise_pct - _epsilon(thresholds.rise_pct) and full_monitoring:
             await _send_alert(session, bot, search, new_snapshot,
                               same_source.price_eur, change_pct, is_drop=False)
             return
@@ -217,7 +224,7 @@ async def _maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
         return
 
     change_pct = (new_snapshot.price_eur - last.price_eur) / last.price_eur * 100
-    is_strong_drop = change_pct <= -thresholds.cross_source_pct + _THRESHOLD_EPSILON
+    is_strong_drop = change_pct < 0 and change_pct <= -thresholds.cross_source_pct + _epsilon(thresholds.cross_source_pct)
     is_historic_low = new_snapshot.price_eur < min(s.price_eur for s in previous_snapshots)
     if not (is_strong_drop or is_historic_low):
         return
@@ -257,7 +264,10 @@ def _target_alert_allowed(session: Session, search: MonitoredSearch,
             AlertSent.search_id == search.id,
             AlertSent.alert_type == ALERT_TYPE_TARGET,
         )
-        .order_by(AlertSent.id.desc())
+        # Ancora = alert obiettivo con snapshot piu' recente, non id
+        # AlertSent maggiore: una valutazione ritardata puo' registrare
+        # dopo un alert su snapshot precedente (CodeRabbit PR #18).
+        .order_by(PriceSnapshot.scraped_at.desc(), PriceSnapshot.id.desc())
         .limit(1)
     ).first()
     if last is None:

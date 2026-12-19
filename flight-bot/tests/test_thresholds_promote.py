@@ -407,3 +407,47 @@ def test_soglie_command_only_in_configured_chat(session):
     replies = _run_soglie(session, ["calo", "9"], chat_id=999)
     assert "solo nel gruppo configurato" in replies[0]
     assert load_thresholds(session) == DEFAULT_THRESHOLDS
+
+
+# ------------------------------------------------- regressioni CodeRabbit
+
+def test_tiny_threshold_does_not_trigger_on_wrong_direction(session):
+    # Soglia minuscola: la tolleranza non deve far scattare un alert di
+    # calo su un prezzo invariato o in rincaro.
+    save_threshold(session, load_thresholds(session), KEY_DROP_PCT, 1e-12)
+    session.commit()
+    search = make_search(session)
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=6)
+    flat = add_snapshot(session, search, "ryanair", 100.0, hours_ago=3)
+    run_alert(session, search, flat).send_message.assert_not_awaited()
+    up = add_snapshot(session, search, "ryanair", 100.01, hours_ago=0)
+    run_alert(session, search, up).send_message.assert_not_awaited()
+
+
+def test_target_anchor_ordered_by_snapshot_time_not_alert_id(session):
+    # Alert obiettivo registrato in ritardo su snapshot precedente: non
+    # deve diventare l'ancora anti-spam al posto di quello piu' recente.
+    search = make_search(session)
+    recent = add_snapshot(session, search, "ryanair", 45.0, hours_ago=3)
+    sent_kwargs(run_alert(session, search, recent))
+    delayed = add_snapshot(session, search, "ryanair", 40.0, hours_ago=6)
+    session.add(AlertSent(search_id=search.id,
+                          price_snapshot_id=delayed.id,
+                          alert_type=ALERT_TYPE_TARGET))
+    session.commit()
+    # Ancora corretta = snapshot recente a 45: 44 e' un ulteriore calo
+    # rispetto all'ancora e genera un nuovo alert obiettivo.
+    snap = add_snapshot(session, search, "ryanair", 44.0, hours_ago=0)
+    text = sent_kwargs(run_alert(session, search, snap))["text"]
+    assert "Prezzo obiettivo raggiunto" in text
+
+
+def test_soglie_reset_clears_invalid_db_row(session):
+    session.add(AlertConfig(key=KEY_DROP_PCT, value=500.0))
+    session.commit()
+    replies = _run_soglie(session, [])
+    assert "al massimo 100%" in replies[0]
+    assert "/soglie reset" in replies[0]
+    replies = _run_soglie(session, ["reset"])
+    assert "ripristinate ai default" in replies[0]
+    assert load_thresholds(session) == DEFAULT_THRESHOLDS
