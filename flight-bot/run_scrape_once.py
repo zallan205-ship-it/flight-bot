@@ -4,8 +4,8 @@ Forza un ciclo di scraping adesso, invece di aspettare che scatti da solo
 aspettare ore. Scrive nel database e può mandare alert su Telegram esattamente
 come farebbe il ciclo automatico.
 
-Di default testa solo i primi LIMITE monitoraggi attivi, non tutti e 104 in
-una volta — 104 richieste reali a Google tutte insieme, al primo vero test,
+Di default testa solo i primi LIMITE monitoraggi attivi, non tutti i 156
+automatici in una volta — tante richieste reali a Google tutte insieme, al primo vero test,
 rischiano di farti rallentare/bloccare temporaneamente. Alza LIMITE (o mettilo
 a None per "tutti") solo dopo aver verificato che i primi vanno bene.
 
@@ -30,12 +30,20 @@ LIMITE = 3  # numero di monitoraggi da testare. Metti a None per farli tutti.
 def scrape_filters(search):
     """Filtri di scraping allineati al ciclo automatico (scheduler).
 
-    Nessun filtro orario per nessun monitoraggio; i soli voli diretti sono
-    richiesti soltanto per i weekend automatici, come in scheduler.py.
+    Fasce orarie salvate sulla ricerca (per le automatiche quelle della
+    configurazione /automatiche, a precisione di minuto); i soli voli
+    diretti sono richiesti soltanto per le automatiche, come in
+    scheduler.py.
     """
     return {
-        "earliest_departure_hour": None,
-        "earliest_return_hour": None,
+        "earliest_departure_hour": getattr(search, "earliest_departure_hour", None),
+        "latest_departure_hour": getattr(search, "latest_departure_hour", None),
+        "earliest_return_hour": getattr(search, "earliest_return_hour", None),
+        "latest_return_hour": getattr(search, "latest_return_hour", None),
+        "earliest_departure_minute": getattr(search, "earliest_departure_minute", None),
+        "latest_departure_minute": getattr(search, "latest_departure_minute", None),
+        "earliest_return_minute": getattr(search, "earliest_return_minute", None),
+        "latest_return_minute": getattr(search, "latest_return_minute", None),
         "direct_only": search.monitor_type == MonitorType.AUTO_WEEKEND,
     }
 
@@ -54,7 +62,8 @@ async def main():
         print(f"Testo {len(searches)} monitoraggi...\n")
 
         for search in searches:
-            days_before = (search.departure_date - datetime.now()).days
+            days_before = (search.departure_date.date()
+                           - datetime.now().date()).days
             print(f"- {search.flight_key}: {search.origin} -> {search.destination}, "
                   f"andata {search.departure_date:%d/%m/%Y}...")
 

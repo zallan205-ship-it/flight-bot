@@ -41,11 +41,9 @@ AUTO_ROUTES = [
     {"origin": "CAG", "destination": "PSA", "topic_id": TOPIC_CAG_PSA},
 ]
 
-# Weekend tipo: partenza sabato sera, ritorno domenica sera.
-WEEKEND_DEPARTURE_WEEKDAY = 5   # 0=lunedì ... 5=sabato
-WEEKEND_DEPARTURE_MIN_HOUR = 17  # "sera" = dalle 17:00 in poi
-WEEKEND_RETURN_WEEKDAY = 6      # domenica
-WEEKEND_RETURN_MIN_HOUR = 17
+# Giorni e fasce orarie delle tratte automatiche (weekend a Pisa e a
+# Cagliari) NON stanno piu' qui: sono configurabili da Telegram con
+# /automatiche e persistenti su DB. Default e logica in auto_routes.py.
 
 # Quanti weekend futuri tenere sotto monitoraggio contemporaneamente.
 # Si allarga automaticamente quando le compagnie rilasciano nuove date
