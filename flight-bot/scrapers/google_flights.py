@@ -443,9 +443,16 @@ def search_leg(origin: str, destination: str, date: datetime,
     # Limite superiore allargato di un'ora: non e' verificato se Google
     # tratti latest_departure_hour=7 come entro le 07:00 o le 07:59, e
     # con 07:00 i voli 07:15/07:30 (fascia default lunedi') sparirebbero
-    # prima del post-filtro locale, che resta il taglio esatto.
-    query_latest_hour = (min(23, latest_minute // 60 + 1)
-                         if latest_minute is not None else latest_hour)
+    # prima del post-filtro locale, che resta il taglio esatto. Per una
+    # fascia che finisce nell'ultima ora (23:xx) non c'e' un'ora oltre
+    # da chiedere: il limite superiore va omesso dalla query, sempre
+    # con post-filtro locale esatto.
+    if latest_minute is None:
+        query_latest_hour = latest_hour
+    elif latest_minute // 60 >= 23:
+        query_latest_hour = None
+    else:
+        query_latest_hour = latest_minute // 60 + 1
     query = _build_one_way_query(origin, destination, date,
                                  query_earliest_hour, query_latest_hour)
 

@@ -489,6 +489,16 @@ async def _run_pass(session, bot: Bot, searches: list[MonitoredSearch], *, cycle
         )
         with context:
             try:
+                # Riletta ora: /automatiche puo' averla disattivata (o
+                # cambiato fascia) dopo la selezione delle attive a
+                # inizio ciclo. Una ricerca disattivata non va
+                # controllata (e non deve consumare lo slot SerpApi).
+                _refresh_search(session, search)
+                if getattr(search, "active", True) is False:
+                    logger.info(
+                        "Ricerca search_id=%s disattivata: salto il "
+                        "controllo", search.id)
+                    continue
                 if _uses_serpapi(search):
                     try:
                         claimed = _claim_serpapi_daily_attempt(search.id)
@@ -508,7 +518,6 @@ async def _run_pass(session, bot: Bot, searches: list[MonitoredSearch], *, cycle
                             "Monitoraggio manuale %s gia' controllato oggi "
                             "via SerpApi: salto", search.flight_key)
                         continue
-                _refresh_search(session, search)
                 fingerprint = _search_fingerprint(search)
                 result = await _scrape_search(session, search)
             except ScraperError as error:

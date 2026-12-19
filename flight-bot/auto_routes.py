@@ -44,8 +44,26 @@ def config_sync_guard():
 
 @asynccontextmanager
 async def config_sync_guard_async():
-    """Come config_sync_guard, ma l'attesa non blocca l'event loop."""
-    await asyncio.to_thread(_config_sync_lock.acquire)
+    """Come config_sync_guard, ma l'attesa non blocca l'event loop.
+
+    Cancellazione durante l'attesa: il thread puo' acquisire il lock
+    dopo che il task e' stato cancellato; senza protezione il lock
+    resterebbe preso per sempre (nessun finally lo rilascia) e
+    /automatiche e discovery resterebbero bloccati fino al riavvio.
+    L'acquisizione e' quindi schermata e, se completa dopo la
+    cancellazione, il lock viene rilasciato dalla callback.
+    """
+    acquire_task = asyncio.ensure_future(
+        asyncio.to_thread(_config_sync_lock.acquire))
+    try:
+        await asyncio.shield(acquire_task)
+    except asyncio.CancelledError:
+        def _release_if_acquired(task):
+            if (not task.cancelled() and task.exception() is None
+                    and task.result()):
+                _config_sync_lock.release()
+        acquire_task.add_done_callback(_release_if_acquired)
+        raise
     try:
         yield
     finally:

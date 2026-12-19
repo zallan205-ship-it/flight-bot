@@ -554,3 +554,91 @@ def test_store_result_discards_superseded_window(session):
             session, Mock(), search, result,
             expected_fingerprint=fingerprint))
     assert session.query(PriceSnapshot).count() == 1
+
+
+def test_run_pass_skips_search_deactivated_before_its_turn(session):
+    import scheduler
+    search = MonitoredSearch(
+        flight_key="CAGPSA0001", origin="CAG", destination="PSA",
+        departure_date=datetime(2026, 12, 19),
+        return_date=datetime(2026, 12, 21),
+        monitor_type=MonitorType.AUTO_WEEKEND,
+        active=False, telegram_topic_id=12)
+    session.add(search)
+    session.commit()
+    scrape = Mock(side_effect=AssertionError("scrape vietato"))
+    with patch.object(scheduler, "_scrape_search", scrape):
+        retryable = asyncio.run(scheduler._run_pass(session, Mock(), [search]))
+    assert retryable == []
+    scrape.assert_not_called()
+
+
+def test_config_sync_guard_async_cancellation_does_not_orphan_lock(monkeypatch):
+    import threading
+
+    class FakeLock:
+        """Acquisizione bloccante controllata dal test (niente attese reali)."""
+
+        def __init__(self):
+            self.acquire_started = threading.Event()
+            self.allow_acquire = threading.Event()
+            self.releases = 0
+
+        def acquire(self):
+            self.acquire_started.set()
+            self.allow_acquire.wait(timeout=5)
+            return True
+
+        def release(self):
+            self.releases += 1
+
+    fake = FakeLock()
+    monkeypatch.setattr(auto_routes, "_config_sync_lock", fake)
+
+    async def scenario():
+        entered = []
+
+        async def waiter():
+            async with auto_routes.config_sync_guard_async():
+                entered.append(True)
+
+        task = asyncio.create_task(waiter())
+        while not fake.acquire_started.is_set():
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # Il thread acquisisce DOPO la cancellazione: il lock deve
+        # essere rilasciato dalla callback, non restare orfano.
+        fake.allow_acquire.set()
+        for _ in range(1000):
+            if fake.releases:
+                break
+            await asyncio.sleep(0)
+        assert fake.releases == 1
+        assert entered == []
+
+    asyncio.run(scenario())
+
+
+def test_google_minute_window_ending_in_last_hour_omits_query_upper_bound():
+    import scrapers.google_flights as google
+
+    def flight(price, hour, minute):
+        segment = SimpleNamespace(departure=SimpleNamespace(time=(hour, minute)))
+        return SimpleNamespace(price=str(price), airlines=["Ryanair"],
+                               flights=[segment])
+
+    html = "<html>AF_initDataCallback</html>"
+    with patch.object(google, "_fetch_html", return_value=html), \
+            patch.object(google, "parse", return_value=[
+                flight(30, 23, 45), flight(40, 23, 15)]), \
+            patch.object(google, "_build_one_way_query",
+                         return_value="query") as build:
+        options = google.search_leg(
+            "PSA", "CAG", datetime(2026, 12, 21), direct_only=True,
+            earliest_minute=23 * 60, latest_minute=23 * 60 + 30)
+    assert [(o.price_eur, o.time) for o in options] == [(40.0, "23:15")]
+    # Nessun limite superiore nella query (23 potrebbe significare
+    # entro le 23:00): il taglio esatto resta il post-filtro locale.
+    assert build.call_args.args[3:] == (23, None)
