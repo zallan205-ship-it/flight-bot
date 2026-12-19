@@ -223,3 +223,18 @@ class TestMainCleanupOnPartialStartup:
         application.shutdown.assert_awaited_once()
         for request in requests:
             request.shutdown.assert_awaited_once()
+
+
+    def test_shutdown_closes_second_request_client_if_first_fails(self):
+        application = _application()
+        application._initialized = False
+        application.bot._initialized = False
+        first, second = MagicMock(), MagicMock()
+        first.shutdown = AsyncMock(side_effect=RuntimeError("chiusura fallita"))
+        second.shutdown = AsyncMock()
+        application.bot._request = [first, second]
+
+        with pytest.raises(RuntimeError, match="chiusura fallita"):
+            asyncio.run(main._shutdown_application(application))
+
+        second.shutdown.assert_awaited_once()

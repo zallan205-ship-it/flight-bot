@@ -85,8 +85,19 @@ async def _shutdown_application(application):
         # fallita): bot.shutdown() chiude le request.
         await bot.shutdown()
         return
+    # Ogni client chiuso indipendentemente: un errore o una cancellazione
+    # sul primo non deve lasciare aperto il secondo.
+    errors = []
     for request in getattr(bot, "_request", None) or ():
-        await request.shutdown()
+        try:
+            await request.shutdown()
+        except BaseException as exc:
+            errors.append(exc)
+    if errors:
+        for exc in errors:
+            if isinstance(exc, asyncio.CancelledError):
+                raise exc
+        raise errors[0]
 
 
 async def _cleanup(scheduler, application, polling_started, application_started):
