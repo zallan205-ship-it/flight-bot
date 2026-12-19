@@ -65,42 +65,94 @@ async def _initialize_telegram_with_retry(application, sleep=None):
             return
 
 
+async def _shutdown_application(application):
+    """application.shutdown(), piu' chiusura client se init mai riuscita.
+
+    Se initialize() fallisce in get_me, PTB lascia aperti i client HTTP
+    delle request ma application.shutdown() ritorna subito perche'
+    l'application non risulta inizializzata: chiudiamo allora le request
+    del bot direttamente (attributi privati PTB 21.4, accesso protetto).
+    """
+    was_initialized = getattr(application, "_initialized", None)
+    await application.shutdown()
+    if was_initialized:
+        return
+    bot = getattr(application, "bot", None)
+    if bot is None:
+        return
+    if getattr(bot, "_initialized", None):
+        # Bot inizializzato ma application no (es. updater.initialize
+        # fallita): bot.shutdown() chiude le request.
+        await bot.shutdown()
+        return
+    for request in getattr(bot, "_request", None) or ():
+        await request.shutdown()
+
+
 async def _cleanup(scheduler, application, polling_started, application_started):
     """Arresto ordinato anche con inizializzazione parziale.
 
     Ordine: prima lo scheduler (non partono piu' ricerche), poi Telegram,
     per ultimo lo scrape runner. Ogni passo e' isolato: se uno solleva, gli
     altri vengono comunque eseguiti e il primo errore viene rilanciato alla
-    fine, non nascosto.
+    fine, non nascosto. Anche una cancellazione (SIGINT) durante un passo
+    non salta i passi restanti: viene conservata e rilanciata alla fine.
+    Le coroutine dei passi vengono create solo quando il passo esegue,
+    cosi' una cancellazione non lascia coroutine mai attese.
     """
     first_error = None
+    cancellation = None
+
+    def _record(exc):
+        nonlocal first_error, cancellation
+        if isinstance(exc, asyncio.CancelledError):
+            if cancellation is None:
+                cancellation = exc
+        elif first_error is None:
+            first_error = exc
+
     if scheduler is not None:
         try:
             scheduler.shutdown()
-        except Exception as exc:
+        except BaseException as exc:
             logger.warning("Cleanup scheduler.shutdown fallito (%s), continuo",
                            type(exc).__name__)
-            first_error = exc
+            _record(exc)
     steps = []
-    if application is not None and polling_started:
-        steps.append(("updater.stop", application.updater.stop()))
+    # updater.running e' la verita': se start_polling() viene interrotto
+    # da una cancellazione, l'updater puo' risultare running anche se
+    # start_polling non e' mai ritornata (polling_started resta False).
+    updater_running = bool(
+        application is not None
+        and getattr(getattr(application, "updater", None), "running", False))
+    if application is not None and (polling_started or updater_running):
+        steps.append(("updater.stop", lambda: application.updater.stop()))
     if application is not None and application_started:
-        steps.append(("application.stop", application.stop()))
+        steps.append(("application.stop", lambda: application.stop()))
     if application is not None:
-        # Sicuro anche se initialize() non e' mai riuscita: PTB ritorna
-        # subito se l'application non risulta inizializzata.
-        steps.append(("application.shutdown", application.shutdown()))
-    for name, coro in steps:
+        steps.append(("application.shutdown",
+                      lambda: _shutdown_application(application)))
+    try:
+        for name, make_coro in steps:
+            try:
+                await make_coro()
+            except BaseException as exc:
+                logger.warning("Cleanup %s fallito (%s), continuo",
+                               name, type(exc).__name__)
+                _record(exc)
+    finally:
+        # Per ultimo, e anche se un arresto sopra solleva o viene
+        # cancellato. Le chiamate ancora in coda vengono annullate;
+        # quella in corso termina da sola (al massimo il timeout HTTP)
+        # e l'interprete la attende all'uscita.
         try:
-            await coro
-        except Exception as exc:
-            logger.warning("Cleanup %s fallito (%s), continuo", name, type(exc).__name__)
-            if first_error is None:
-                first_error = exc
-    # Per ultimo, e anche se un arresto sopra solleva. Le chiamate ancora in
-    # coda vengono annullate; quella in corso termina da sola (al massimo il
-    # timeout HTTP) e l'interprete la attende all'uscita.
-    shutdown_scrape_runner()
+            shutdown_scrape_runner()
+        except BaseException as exc:
+            logger.warning("Cleanup shutdown_scrape_runner fallito (%s)",
+                           type(exc).__name__)
+            _record(exc)
+    if cancellation is not None:
+        raise cancellation
     if first_error is not None:
         raise first_error
 
@@ -110,6 +162,7 @@ async def main():
     application = None
     polling_started = False
     application_started = False
+    primary_error = None
     try:
         init_db()
         discover_new_weekends()  # popola subito i weekend, non aspettare il cron delle 03:00
@@ -126,8 +179,29 @@ async def main():
         logger.info("Flight Bot operativo: polling Telegram avviato")
 
         await asyncio.Event().wait()  # tiene vivo il processo
-    finally:
+    except BaseException as exc:
+        primary_error = exc
+    try:
         await _cleanup(scheduler, application, polling_started, application_started)
+    except BaseException as cleanup_error:
+        if primary_error is None:
+            raise
+        if isinstance(cleanup_error, asyncio.CancelledError) and not isinstance(
+                primary_error, asyncio.CancelledError):
+            # SIGINT durante il cleanup: la cancellazione vince.
+            raise
+        if isinstance(primary_error, asyncio.CancelledError) and not isinstance(
+                cleanup_error, asyncio.CancelledError):
+            # Arresto normale (cancellazione) ma cleanup fallito: l'errore
+            # di cleanup deve emergere, non sembrare un arresto pulito.
+            raise
+        # L'errore di avvio resta quello propagato: quello di cleanup e'
+        # gia' stato loggato da _cleanup, non deve mascherare la causa.
+        logger.warning("Cleanup fallito (%s) dopo errore di avvio (%s)",
+                       type(cleanup_error).__name__,
+                       type(primary_error).__name__)
+    if primary_error is not None:
+        raise primary_error
 
 
 if __name__ == "__main__":
