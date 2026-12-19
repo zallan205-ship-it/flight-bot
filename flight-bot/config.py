@@ -90,6 +90,13 @@ PRICE_DROP_THRESHOLD_PCT = 5.0
 # Soglia per segnalare un RINCARO (solo su monitoraggi manuali o voli "promossi").
 PRICE_RISE_THRESHOLD_PCT = 5.0
 
+# Eccezione cross-source: gli alert ordinari confrontano solo prezzi della
+# STESSA fonte. Se però una fonte diversa dall'ultima rilevazione trova un
+# calo di almeno questa percentuale (o il minimo storico della ricerca),
+# l'alert parte comunque, dichiarando il cambio fonte e che il confronto
+# tra fonti diverse è indicativo.
+CROSS_SOURCE_DROP_THRESHOLD_PCT = 20.0
+
 # Intervallo di polling dello scraping (minuti). Differenziato per dare priorità
 # alle rotte automatiche rispetto a quelle manuali se il carico diventa un problema.
 SCRAPE_INTERVAL_MINUTES_AUTO = 180

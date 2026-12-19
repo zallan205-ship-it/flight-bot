@@ -39,3 +39,40 @@ def test_manual_filters_no_direct_only_no_time_filters():
         "earliest_return_hour": None,
         "direct_only": False,
     }
+
+
+def test_main_initializes_schema_before_opening_session(monkeypatch):
+    """Regressione review PR #15: lo standalone scrive alert_sent (con
+    alert_type) e deve migrare lo schema prima, come main.py, anche se il
+    servizio non e' mai partito con questa versione."""
+    import asyncio
+
+    calls = []
+
+    class _Query:
+        def filter_by(self, **_kwargs):
+            return self
+
+        def limit(self, _n):
+            return self
+
+        def all(self):
+            return []
+
+    class _Session:
+        def query(self, _model):
+            return _Query()
+
+        def close(self):
+            calls.append("close")
+
+    monkeypatch.setattr(run_scrape_once, "init_db", lambda: calls.append("init_db"))
+    monkeypatch.setattr(
+        run_scrape_once, "SessionLocal",
+        lambda: calls.append("session") or _Session(),
+    )
+    monkeypatch.setattr(run_scrape_once, "Bot", lambda token: object())
+
+    asyncio.run(run_scrape_once.main())
+
+    assert calls == ["init_db", "session", "close"]
