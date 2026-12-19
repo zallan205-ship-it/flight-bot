@@ -399,3 +399,97 @@ def test_init_db_adds_alert_type_column_to_existing_table(tmp_path, monkeypatch)
             text("SELECT alert_type FROM alert_sent WHERE id = 1")
         ).one()
     assert row[0] is None
+
+
+class _FakeResult:
+    def __init__(self, value):
+        self._value = value
+
+    def scalar(self):
+        return self._value
+
+
+class _FakeConnection:
+    """Connessione PostgreSQL simulata per il lock advisory."""
+
+    def __init__(self, try_results):
+        self._try_results = list(try_results)
+        self.statements = []
+        self.closed = False
+
+    def execute(self, statement, params=None):
+        sql = str(statement)
+        self.statements.append((sql, params))
+        if "pg_try_advisory_lock" in sql:
+            return _FakeResult(self._try_results.pop(0))
+        return _FakeResult(True)
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeBind:
+    def __init__(self, dialect_name, connection=None):
+        self.dialect = type("Dialect", (), {"name": dialect_name})()
+        self._connection = connection
+
+    def connect(self):
+        return self._connection
+
+
+class _FakeSession:
+    def __init__(self, bind):
+        self._bind = bind
+
+    def get_bind(self):
+        return self._bind
+
+
+def test_search_alert_lock_waits_until_free_and_unlocks(monkeypatch):
+    # Lock occupato da un altro processo per due tentativi, poi libero:
+    # la valutazione aspetta (polling) e alla fine rilascia il lock.
+    monkeypatch.setattr(alerts, "_ALERT_LOCK_POLL_SECONDS", 0)
+    connection = _FakeConnection(try_results=[False, False, True])
+    fake_session = _FakeSession(_FakeBind("postgresql", connection))
+
+    async def scenario():
+        async with alerts._search_alert_lock(fake_session, search_id=42):
+            pass
+
+    asyncio.run(scenario())
+    sqls = [sql for sql, _ in connection.statements]
+    assert sqls.count("SELECT pg_try_advisory_lock(:namespace, :search_id)") == 3
+    assert sqls[-1] == "SELECT pg_advisory_unlock(:namespace, :search_id)"
+    assert all(params == {"namespace": alerts._ALERT_LOCK_NAMESPACE,
+                          "search_id": 42}
+               for _, params in connection.statements)
+    assert connection.closed
+
+
+def test_search_alert_lock_unlocks_on_exception(monkeypatch):
+    # Invio fallito dentro il lock: unlock garantito, connessione chiusa,
+    # nessun livello anti-spam consumato (nessun AlertSent registrato).
+    monkeypatch.setattr(alerts, "_ALERT_LOCK_POLL_SECONDS", 0)
+    connection = _FakeConnection(try_results=[True])
+    fake_session = _FakeSession(_FakeBind("postgresql", connection))
+
+    async def scenario():
+        async with alerts._search_alert_lock(fake_session, search_id=7):
+            raise RuntimeError("invio fallito")
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(scenario())
+    assert connection.statements[-1][0] == \
+        "SELECT pg_advisory_unlock(:namespace, :search_id)"
+    assert connection.closed
+
+
+def test_search_alert_lock_noop_outside_postgresql():
+    # SQLite (test): no-op dichiarato, nessuna connessione aperta.
+    fake_session = _FakeSession(_FakeBind("sqlite", connection=None))
+
+    async def scenario():
+        async with alerts._search_alert_lock(fake_session, search_id=1):
+            return "ok"
+
+    assert asyncio.run(scenario()) == "ok"

@@ -1,6 +1,8 @@
+import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.orm import Session
 from telegram import Bot
 
@@ -36,7 +38,68 @@ def _source_label(source: str) -> str:
     return SOURCE_LABELS.get(source, source)
 
 
+# Namespace (classid) dei lock advisory per-ricerca: la chiave completa è
+# (namespace, search.id), così ricerche diverse non si bloccano a vicenda.
+_ALERT_LOCK_NAMESPACE = 727272
+_ALERT_LOCK_POLL_SECONDS = 0.1
+
+
+@asynccontextmanager
+async def _search_alert_lock(session: Session, search_id: int):
+    """
+    Serializza valutazione + invio alert per una ricerca tra processi.
+
+    Senza lock, due valutazioni concorrenti sulla stessa ricerca possono
+    entrambe superare il controllo anti-spam cross-source prima che una
+    delle due registri l'AlertSent, inviando un duplicato (osservazione
+    CodeRabbit sulla PR #15; soluzione scelta da Alexander 2026-12-19).
+
+    Su PostgreSQL usa un lock advisory session-level tenuto su una
+    connessione dedicata per tutta la valutazione: la connessione non
+    torna nel pool finché il lock non è rilasciato, quindi il lock non
+    resta appeso a una connessione riciclata. L'acquisizione è con
+    pg_try_advisory_lock + polling async, per non bloccare l'event loop
+    mentre un altro processo detiene il lock. L'unlock è garantito anche
+    su eccezione (es. invio Telegram fallito: nessun AlertSent registrato,
+    livello anti-spam non consumato).
+
+    Fuori da PostgreSQL (SQLite nei test) è un no-op dichiarato: la
+    serializzazione tra processi è garantita solo in produzione.
+    """
+    bind = session.get_bind()
+    if bind.dialect.name != "postgresql":
+        yield
+        return
+
+    connection = bind.connect()
+    acquired = False
+    try:
+        while not acquired:
+            acquired = bool(connection.execute(
+                text("SELECT pg_try_advisory_lock(:namespace, :search_id)"),
+                {"namespace": _ALERT_LOCK_NAMESPACE, "search_id": search_id},
+            ).scalar())
+            if not acquired:
+                await asyncio.sleep(_ALERT_LOCK_POLL_SECONDS)
+        yield
+    finally:
+        try:
+            if acquired:
+                connection.execute(
+                    text("SELECT pg_advisory_unlock(:namespace, :search_id)"),
+                    {"namespace": _ALERT_LOCK_NAMESPACE, "search_id": search_id},
+                )
+        finally:
+            connection.close()
+
+
 async def maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
+                            new_snapshot: PriceSnapshot) -> None:
+    async with _search_alert_lock(session, search.id):
+        await _maybe_send_alert(session, bot, search, new_snapshot)
+
+
+async def _maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
                             new_snapshot: PriceSnapshot) -> None:
     """
     Da chiamare subito dopo aver salvato un nuovo PriceSnapshot.

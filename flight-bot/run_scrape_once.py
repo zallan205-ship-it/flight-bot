@@ -14,7 +14,7 @@ Uso: python run_scrape_once.py
 import asyncio
 from datetime import datetime
 
-from db import SessionLocal
+from db import SessionLocal, init_db
 from models import MonitoredSearch, MonitorType
 from scrapers.google_flights import scrape_price as scrape_google
 from alerts import maybe_send_alert
@@ -41,6 +41,10 @@ def scrape_filters(search):
 
 
 async def main():
+    # Come main.py: crea/migra lo schema (es. colonna alert_sent.alert_type)
+    # prima di scrivere snapshot/alert, anche se il servizio non e' mai partito
+    # con questa versione del codice.
+    init_db()
     session = SessionLocal()
     bot = Bot(token=TELEGRAM_BOT_TOKEN)
     try:
