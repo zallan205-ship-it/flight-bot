@@ -582,6 +582,7 @@ def test_config_sync_guard_async_cancellation_does_not_orphan_lock(monkeypatch):
         def __init__(self):
             self.acquire_started = threading.Event()
             self.allow_acquire = threading.Event()
+            self.released = threading.Event()
             self.releases = 0
 
         def acquire(self):
@@ -591,6 +592,7 @@ def test_config_sync_guard_async_cancellation_does_not_orphan_lock(monkeypatch):
 
         def release(self):
             self.releases += 1
+            self.released.set()
 
     fake = FakeLock()
     monkeypatch.setattr(auto_routes, "_config_sync_lock", fake)
@@ -603,18 +605,17 @@ def test_config_sync_guard_async_cancellation_does_not_orphan_lock(monkeypatch):
                 entered.append(True)
 
         task = asyncio.create_task(waiter())
-        while not fake.acquire_started.is_set():
-            await asyncio.sleep(0)
+        assert await asyncio.wait_for(
+            asyncio.to_thread(fake.acquire_started.wait, 5), timeout=6)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
         # Il thread acquisisce DOPO la cancellazione: il lock deve
         # essere rilasciato dalla callback, non restare orfano.
         fake.allow_acquire.set()
-        for _ in range(1000):
-            if fake.releases:
-                break
-            await asyncio.sleep(0)
+        assert await asyncio.wait_for(
+            asyncio.to_thread(fake.released.wait, 5), timeout=6), \
+            "lock rimasto acquisito dopo cancellazione"
         assert fake.releases == 1
         assert entered == []
 
