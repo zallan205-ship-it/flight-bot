@@ -83,8 +83,10 @@ def sent_text(bot):
 
 
 def test_first_price_ever_no_alert(session):
+    # Sopra il prezzo obiettivo (50 euro): nessun confronto ordinario
+    # possibile e nessun alert obiettivo.
     search = make_search(session)
-    snap = add_snapshot(session, search, "ryanair", 50.0, hours_ago=0)
+    snap = add_snapshot(session, search, "ryanair", 60.0, hours_ago=0)
     bot = run_alert(session, search, snap)
     bot.send_message.assert_not_awaited()
 

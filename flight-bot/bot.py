@@ -21,6 +21,17 @@ Comandi Telegram per la gestione dei monitoraggi.
       /automatiche cagliari andata1 venerdi 17:00-
       /automatiche reset  (ripristina i default)
       Solo nel gruppo configurato (TELEGRAM_CHAT_ID).
+
+  /soglie
+      Mostra le soglie alert (calo, rincaro, calo forte cross-source,
+      prezzo obiettivo). Con argomenti le modifica, es.
+      /soglie calo 5
+      /soglie obiettivo 50
+      /soglie reset  (ripristina i default 5/5/20/50)
+      Solo nel gruppo configurato (TELEGRAM_CHAT_ID).
+
+  Pulsante "⭐ Promuovi" negli alert automatici: promuove la ricerca a
+  monitoraggio completo, come /monitora CHIAVE.
 """
 import logging
 import re
@@ -37,6 +48,10 @@ from auto_routes import (
     LEG_LABELS, SCHEMAS, LegConfig, config_sync_guard_async, format_config,
     load_config,
     parse_weekday, parse_window, reset_config, save_leg, sync_auto_searches,
+)
+from alert_thresholds import (
+    KEY_ALIASES, LABELS, format_thresholds, load_thresholds, parse_value,
+    reset_thresholds, save_threshold,
 )
 from db import SessionLocal
 from models import MonitoredSearch, MonitorType, build_flight_key
@@ -152,6 +167,23 @@ async def monitora(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(msg)
 
 
+def _promote_search(session, search: MonitoredSearch) -> str:
+    """Promuove una ricerca a monitoraggio completo (senza commit).
+
+    Ritorna "promoted", "already" (già completo) o "inactive"
+    (scaduta/disattivata). Stessa riga: niente duplicati, storico e
+    fonte conservati, alert futuri nel topic manuale, rincari attivi.
+    """
+    if not search.active:
+        return "inactive"
+    if search.full_monitoring:
+        return "already"
+    search.full_monitoring = True
+    search.telegram_topic_id = TOPIC_MANUAL
+    session.flush()
+    return "promoted"
+
+
 async def _promuovi_volo(update: Update, flight_key: str):
     session = SessionLocal()
     try:
@@ -160,22 +192,76 @@ async def _promuovi_volo(update: Update, flight_key: str):
             await update.message.reply_text(f"Nessun volo trovato con chiave {flight_key}.")
             return
 
-        if search.full_monitoring:
+        outcome = _promote_search(session, search)
+        if outcome == "already":
             await update.message.reply_text(
                 f"{flight_key} è già in monitoraggio completo (ribassi + rincari, topic monitoraggi manuali)."
             )
             return
-
-        search.full_monitoring = True
-        search.telegram_topic_id = TOPIC_MANUAL
+        if outcome == "inactive":
+            await update.message.reply_text(
+                f"{flight_key} non è più attivo (scaduto o disattivato): non può essere promosso."
+            )
+            return
         session.commit()
     finally:
         session.close()
 
     await update.message.reply_text(
         f"{flight_key} promosso a monitoraggio completo: da ora segnala anche i rincari, "
-        f"e i suoi alert usciranno in questo topic invece che in quello di rotta."
+        f"e i suoi alert usciranno nel topic dei monitoraggi manuali invece che in quello di rotta."
     )
+
+
+async def gestisci_promozione(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Callback del pulsante "⭐ Promuovi" negli alert automatici."""
+    query = update.callback_query
+    chat = update.effective_chat
+    if chat is None or chat.id != TELEGRAM_CHAT_ID:
+        await query.answer(
+            "Promozione disponibile solo nel gruppo configurato del bot.",
+            show_alert=True)
+        return
+
+    try:
+        search_id = int(query.data.split("|", 1)[1])
+    except (IndexError, ValueError):
+        await query.answer("Errore nel leggere la promozione.", show_alert=True)
+        return
+
+    session = SessionLocal()
+    try:
+        search = session.query(MonitoredSearch).filter_by(id=search_id).first()
+        if search is None:
+            await query.answer("Ricerca non trovata.", show_alert=True)
+            return
+        flight_key = search.flight_key or f"#{search.id}"
+        outcome = _promote_search(session, search)
+        if outcome == "promoted":
+            session.commit()
+    finally:
+        session.close()
+
+    if outcome == "already":
+        await query.answer(f"{flight_key} è già in monitoraggio completo.")
+        return
+    if outcome == "inactive":
+        await query.answer(
+            f"{flight_key} non è più attivo (scaduto o disattivato).",
+            show_alert=True)
+        return
+
+    await query.answer(f"{flight_key} promosso a monitoraggio completo ⭐")
+    # Via il pulsante dal messaggio di alert: la promozione è fatta.
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except Exception:
+        logger.warning("Rimozione pulsante Promuovi fallita", exc_info=True)
+    if query.message is not None:
+        await query.message.reply_text(
+            f"⭐ {flight_key} promosso a monitoraggio completo: da ora "
+            f"segnala anche i rincari, e i suoi alert usciranno nel topic "
+            f"dei monitoraggi manuali.")
 
 
 async def elenco(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -526,13 +612,99 @@ async def _automatiche_locked(update: Update, args: list[str]):
         session.close()
 
 
+SOGLIE_USAGE = (
+    "Uso:\n"
+    "/soglie — mostra le soglie attuali\n"
+    "/soglie calo 5 — soglia ribasso % (default 5)\n"
+    "/soglie rincaro 5 — soglia rincaro % solo manuali/promossi (default 5)\n"
+    "/soglie cross 20 — calo forte da altra fonte % (default 20)\n"
+    "/soglie obiettivo 50 — alert immediato a prezzo <= obiettivo € (default 50)\n"
+    "/soglie reset — ripristina i default\n"
+    "Valori con virgola ammessi, es. /soglie calo 7,5"
+)
+
+
+async def soglie(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Mostra/modifica le soglie alert persistenti su DB.
+
+    Solo nel gruppo configurato, come /automatiche: e' l'unico
+    riferimento di autorizzazione esistente.
+    """
+    chat = update.effective_chat
+    if chat is None or chat.id != TELEGRAM_CHAT_ID:
+        await update.message.reply_text(
+            "Questo comando è disponibile solo nel gruppo configurato del bot.")
+        return
+
+    args = [arg.strip().lower() for arg in (context.args or [])]
+    session = SessionLocal()
+    try:
+        # Reset prima del caricamento: una riga non valida su DB (solo
+        # da modifica manuale) blocca gli alert, e il reset deve poterla
+        # cancellare per ripristinare i default (CodeRabbit PR #18).
+        if args in (["reset"], ["ripristina"], ["default"]):
+            thresholds = reset_thresholds(session)
+            session.commit()
+            await update.message.reply_text(
+                "Soglie ripristinate ai default.\n\n"
+                f"{format_thresholds(thresholds)}")
+            return
+
+        try:
+            thresholds = load_thresholds(session)
+        except ValueError as error:
+            logger.exception("Configurazione soglie non valida su DB")
+            await update.message.reply_text(
+                f"⚠️ {error}\nUsa /soglie reset per ripristinare i default.")
+            return
+
+        if not args:
+            await update.message.reply_text(
+                f"{format_thresholds(thresholds)}\n\n{SOGLIE_USAGE}")
+            return
+
+        if len(args) != 2:
+            await update.message.reply_text(
+                "⚠️ Servono nome della soglia e valore.\n\n"
+                f"{SOGLIE_USAGE}")
+            return
+
+        key = KEY_ALIASES.get(args[0].replace("_", "-"))
+        if key is None:
+            await update.message.reply_text(
+                f"⚠️ Soglia non valida: '{args[0]}'. "
+                f"Usa: calo, rincaro, cross, obiettivo.\n\n{SOGLIE_USAGE}")
+            return
+
+        try:
+            value = parse_value(args[1])
+            thresholds = save_threshold(session, thresholds, key, value)
+        except ValueError as error:
+            session.rollback()
+            await update.message.reply_text(f"⚠️ {error}\n\n{SOGLIE_USAGE}")
+            return
+
+        session.commit()
+        await update.message.reply_text(
+            f"✅ {LABELS[key]} aggiornata.\n\n{format_thresholds(thresholds)}")
+    except Exception:
+        session.rollback()
+        logger.exception("Comando /soglie fallito")
+        await update.message.reply_text(
+            "Non sono riuscito ad aggiornare le soglie. Riprova più tardi.")
+    finally:
+        session.close()
+
+
 def build_application() -> Application:
     application = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
     application.add_handler(CommandHandler("monitora", monitora))
     application.add_handler(CommandHandler("elenco", elenco))
     application.add_handler(CommandHandler("cerca", cerca))
     application.add_handler(CommandHandler("automatiche", automatiche))
+    application.add_handler(CommandHandler("soglie", soglie))
     application.add_handler(CallbackQueryHandler(gestisci_selezione, pattern=r"^sel\|"))
+    application.add_handler(CallbackQueryHandler(gestisci_promozione, pattern=r"^promote\|"))
 
     # Registra i comandi per il menu "/" di Telegram (autocomplete con
     # descrizione). post_init viene chiamato una volta all'avvio, prima che
@@ -543,6 +715,7 @@ def build_application() -> Application:
             ("cerca", "Cerca voli senza scali con prezzo attuale e scegline uno da monitorare"),
             ("elenco", "Elenca i monitoraggi manuali/promossi attivi"),
             ("automatiche", "Mostra/modifica giorni e fasce delle tratte automatiche"),
+            ("soglie", "Mostra/modifica soglie alert e prezzo obiettivo"),
         ])
 
     application.post_init = _register_commands

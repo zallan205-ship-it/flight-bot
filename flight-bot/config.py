@@ -81,19 +81,11 @@ RED_PERIODS: list[RedPeriod] = [
 
 # --- Alert -------------------------------------------------------------------------
 
-# Alert solo se il prezzo scende di almeno questa percentuale rispetto
-# all'ultimo prezzo noto per la stessa combinazione rotta+data+orario.
-PRICE_DROP_THRESHOLD_PCT = 5.0
-
-# Soglia per segnalare un RINCARO (solo su monitoraggi manuali o voli "promossi").
-PRICE_RISE_THRESHOLD_PCT = 5.0
-
-# Eccezione cross-source: gli alert ordinari confrontano solo prezzi della
-# STESSA fonte. Se però una fonte diversa dall'ultima rilevazione trova un
-# calo di almeno questa percentuale (o il minimo storico della ricerca),
-# l'alert parte comunque, dichiarando il cambio fonte e che il confronto
-# tra fonti diverse è indicativo.
-CROSS_SOURCE_DROP_THRESHOLD_PCT = 20.0
+# Soglie alert (calo, rincaro, calo forte cross-source, prezzo obiettivo)
+# NON stanno piu' qui come valori effettivi: sono configurabili da
+# Telegram con /soglie e persistenti su DB. Default e logica in
+# alert_thresholds.py (calo 5%, rincaro 5%, cross-source 20%,
+# obiettivo 50 euro, approvati da Alexander il 2026-12-19).
 
 # Intervallo di polling dello scraping (minuti). Differenziato per dare priorità
 # alle rotte automatiche rispetto a quelle manuali se il carico diventa un problema.
