@@ -412,17 +412,31 @@ class _FakeResult:
 class _FakeConnection:
     """Connessione PostgreSQL simulata per il lock advisory."""
 
-    def __init__(self, try_results):
+    def __init__(self, try_results, unlock_result=True, unlock_raises=False):
         self._try_results = list(try_results)
+        self._unlock_result = unlock_result
+        self._unlock_raises = unlock_raises
         self.statements = []
         self.closed = False
+        self.invalidated = False
+        self.commits = 0
 
     def execute(self, statement, params=None):
         sql = str(statement)
         self.statements.append((sql, params))
         if "pg_try_advisory_lock" in sql:
             return _FakeResult(self._try_results.pop(0))
+        if "pg_advisory_unlock" in sql and self._unlock_raises:
+            raise RuntimeError("unlock fallito")
+        if "pg_advisory_unlock" in sql:
+            return _FakeResult(self._unlock_result)
         return _FakeResult(True)
+
+    def commit(self):
+        self.commits += 1
+
+    def invalidate(self):
+        self.invalidated = True
 
     def close(self):
         self.closed = True
@@ -493,3 +507,34 @@ def test_search_alert_lock_noop_outside_postgresql():
             return "ok"
 
     assert asyncio.run(scenario()) == "ok"
+
+
+def test_search_alert_lock_invalidates_connection_when_unlock_fails(monkeypatch):
+    # Unlock che ritorna False: la connessione non deve tornare nel pool
+    # con il lock attivo.
+    monkeypatch.setattr(alerts, "_ALERT_LOCK_POLL_SECONDS", 0)
+    connection = _FakeConnection(try_results=[True], unlock_result=False)
+    fake_session = _FakeSession(_FakeBind("postgresql", connection))
+
+    async def scenario():
+        async with alerts._search_alert_lock(fake_session, search_id=3):
+            pass
+
+    asyncio.run(scenario())
+    assert connection.invalidated
+    assert connection.closed
+
+
+def test_search_alert_lock_invalidates_connection_when_unlock_raises(monkeypatch):
+    monkeypatch.setattr(alerts, "_ALERT_LOCK_POLL_SECONDS", 0)
+    connection = _FakeConnection(try_results=[True], unlock_raises=True)
+    fake_session = _FakeSession(_FakeBind("postgresql", connection))
+
+    async def scenario():
+        async with alerts._search_alert_lock(fake_session, search_id=3):
+            pass
+
+    with pytest.raises(RuntimeError, match="unlock fallito"):
+        asyncio.run(scenario())
+    assert connection.invalidated
+    assert connection.closed

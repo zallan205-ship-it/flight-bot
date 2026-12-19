@@ -81,14 +81,28 @@ async def _search_alert_lock(session: Session, search_id: int):
             ).scalar())
             if not acquired:
                 await asyncio.sleep(_ALERT_LOCK_POLL_SECONDS)
+        # Il lock è session-level: sopravvive alla fine della transazione.
+        # Chiuderla evita che la connessione resti idle-in-transaction
+        # durante l'attesa dell'invio Telegram (timeout lato PostgreSQL
+        # farebbe cadere la sessione e con essa il lock).
+        connection.commit()
         yield
     finally:
         try:
             if acquired:
-                connection.execute(
+                unlocked = bool(connection.execute(
                     text("SELECT pg_advisory_unlock(:namespace, :search_id)"),
                     {"namespace": _ALERT_LOCK_NAMESPACE, "search_id": search_id},
-                )
+                ).scalar())
+                connection.commit()
+                if not unlocked:
+                    # Lock non rilasciato: la connessione non deve tornare
+                    # nel pool con il lock attivo, o bloccherebbe le
+                    # valutazioni successive per questa ricerca.
+                    connection.invalidate()
+        except Exception:
+            connection.invalidate()
+            raise
         finally:
             connection.close()
 
