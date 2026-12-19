@@ -418,18 +418,36 @@ def search_leg(origin: str, destination: str, date: datetime,
                earliest_hour: int | None = None,
                latest_hour: int | None = None,
                direct_only: bool = False,
-               max_results: int | None = None) -> list[LegOption]:
+               max_results: int | None = None,
+               earliest_minute: int | None = None,
+               latest_minute: int | None = None) -> list[LegOption]:
     """
     Cerca le opzioni per UNA sola tratta (sola andata), ordinate per prezzo
     crescente. È la funzione di base su cui si appoggiano sia scrape_price()
     (che prende solo la più economica) sia search_options() per /cerca (che
     ne mostra diverse per costruire le combinazioni andata×ritorno).
 
+    Le fasce a minuto (minuti da mezzanotte, estremi inclusi, tratte
+    automatiche configurabili) sono applicate esattamente sulle opzioni:
+    la query a Google conosce solo le ore, quindi viene allargata all'ora
+    contenente il limite e il taglio preciso avviene qui sotto.
+
     Risposta valida senza voli -> []. Errore tecnico (rete, HTTP, consenso,
     parsing, risposta di errore di Google = FlightsNotFound) -> ScraperError:
     i due casi non vanno mai confusi.
     """
-    query = _build_one_way_query(origin, destination, date, earliest_hour, latest_hour)
+    # Per ciascun lato, il limite a minuto (se presente) sostituisce
+    # quello orario: la query chiede l'ora che lo contiene.
+    query_earliest_hour = (earliest_minute // 60
+                           if earliest_minute is not None else earliest_hour)
+    # Limite superiore allargato di un'ora: non e' verificato se Google
+    # tratti latest_departure_hour=7 come entro le 07:00 o le 07:59, e
+    # con 07:00 i voli 07:15/07:30 (fascia default lunedi') sparirebbero
+    # prima del post-filtro locale, che resta il taglio esatto.
+    query_latest_hour = (min(23, latest_minute // 60 + 1)
+                         if latest_minute is not None else latest_hour)
+    query = _build_one_way_query(origin, destination, date,
+                                 query_earliest_hour, query_latest_hour)
 
     has_marker = None
     try:
@@ -483,6 +501,18 @@ def search_leg(origin: str, destination: str, date: datetime,
             continue
         if not f.flights:
             continue
+        departure_time = f.flights[0].departure.time
+        if departure_time is not None:
+            departure_minute = departure_time[0] * 60 + departure_time[1]
+            if (earliest_minute is not None
+                    and departure_minute < earliest_minute):
+                continue
+            if latest_minute is not None and departure_minute > latest_minute:
+                continue
+        elif earliest_minute is not None or latest_minute is not None:
+            # Senza orario non si puo' verificare la fascia a minuto:
+            # l'opzione non viene accettata come se fosse dentro.
+            continue
         opzioni.append(LegOption(
             price_eur=float(f.price),
             time=_format_time(f.flights[0].departure.time),
@@ -500,6 +530,10 @@ def scrape_price(origin: str, destination: str, departure_date: datetime,
                   latest_departure_hour: int | None = None,
                   earliest_return_hour: int | None = None,
                   latest_return_hour: int | None = None,
+                  earliest_departure_minute: int | None = None,
+                  latest_departure_minute: int | None = None,
+                  earliest_return_minute: int | None = None,
+                  latest_return_minute: int | None = None,
                   direct_only: bool = False) -> ScrapedPrice | None:
     """
     Prezzo più economico per la combinazione andata(+ritorno) richiesta.
@@ -514,7 +548,9 @@ def scrape_price(origin: str, destination: str, departure_date: datetime,
     """
     with diagnostic_context(leg="outbound"):
         andata = search_leg(origin, destination, departure_date,
-                             earliest_departure_hour, latest_departure_hour, direct_only)
+                             earliest_departure_hour, latest_departure_hour, direct_only,
+                             earliest_minute=earliest_departure_minute,
+                             latest_minute=latest_departure_minute)
     if not andata:
         return None
     piu_economica_andata = andata[0]
@@ -525,7 +561,9 @@ def scrape_price(origin: str, destination: str, departure_date: datetime,
     if return_date:
         with diagnostic_context(leg="return"):
             ritorno = search_leg(destination, origin, return_date,
-                                  earliest_return_hour, latest_return_hour, direct_only)
+                                  earliest_return_hour, latest_return_hour, direct_only,
+                                  earliest_minute=earliest_return_minute,
+                                  latest_minute=latest_return_minute)
         if not ritorno:
             return None
         piu_economico_ritorno = ritorno[0]

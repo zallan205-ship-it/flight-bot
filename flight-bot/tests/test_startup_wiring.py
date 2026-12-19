@@ -8,8 +8,8 @@ Cosa si verifica:
   - main.py si importa e ha cio' che gli serve;
   - start_scheduler() registra tutti i job previsti;
   - la sequenza di avvio popola i weekend prima di far partire il polling;
-  - discover_new_weekends / _next_weekend_dates fanno quello che il progetto promette
-    (generazione automatica dei weekend PSA-CAG / CAG-PSA, senza duplicati).
+  - discover_new_weekends fa quello che il progetto promette
+    (generazione automatica weekend a Pisa/Cagliari, senza duplicati).
 
 Tutto offline: nessun polling Telegram, nessuna richiesta di rete.
 """
@@ -171,29 +171,29 @@ class TestStartupSequence:
 
 # ------------------------------------------ 5. discover_new_weekends: comportamento ----
 
-class TestNextWeekendDates:
+class TestDefaultCombinations:
+    """Default Fase 3: weekend a Pisa (sab->lun) e a Cagliari (ven/sab->dom).
 
-    def test_returns_consecutive_saturday_sunday_pairs(self):
-        pairs = scheduler._next_weekend_dates(6)
+    I dettagli di generazione/configurazione sono in test_auto_routes.py;
+    qui si verifica che lo scheduler li usi davvero.
+    """
 
-        assert len(pairs) == 6
-        for departure, ret in pairs:
-            assert departure.weekday() == scheduler.WEEKEND_DEPARTURE_WEEKDAY
-            assert (departure.hour, departure.minute) == (scheduler.WEEKEND_DEPARTURE_MIN_HOUR, 0)
-            assert ret.weekday() == scheduler.WEEKEND_RETURN_WEEKDAY
-            assert (ret.hour, ret.minute) == (scheduler.WEEKEND_RETURN_MIN_HOUR, 0)
-            assert (ret.date() - departure.date()) == timedelta(days=1)
-        departures = [d for d, _ in pairs]
-        assert all(b - a == timedelta(weeks=1) for a, b in zip(departures, departures[1:]))
+    def test_three_combinations_per_week_with_expected_weekdays(self):
+        from auto_routes import default_config, generate_combinations
+        combinations = generate_combinations(default_config(), 6)
+        assert len(combinations) == 18
+        shapes = {(c.origin, c.departure_date.weekday(),
+                   c.return_date.weekday()) for c in combinations}
+        assert shapes == {("CAG", 5, 0), ("PSA", 4, 6), ("PSA", 5, 6)}
 
     def test_starts_from_the_current_week_not_from_the_past(self):
-        first_departure = scheduler._next_weekend_dates(1)[0][0]
-
-        assert first_departure.date() >= datetime.now().date()
-        assert first_departure.date() - datetime.now().date() < timedelta(days=7)
+        from auto_routes import default_config, generate_combinations
+        first = generate_combinations(default_config(), 1)[0]
+        assert first.departure_date.date() >= datetime.now().date()
 
     def test_zero_weekends_gives_an_empty_list(self):
-        assert scheduler._next_weekend_dates(0) == []
+        from auto_routes import default_config, generate_combinations
+        assert generate_combinations(default_config(), 0) == []
 
 
 @pytest.fixture
@@ -214,7 +214,8 @@ def _auto_weekends(Session):
 class TestDiscoverNewWeekends:
 
     def expected_count(self):
-        return scheduler.WEEKENDS_HORIZON_TO_TRACK * len(scheduler.AUTO_ROUTES)
+        # 3 combinazioni a settimana: Pisa sab->lun, Cagliari ven->dom e sab->dom
+        return scheduler.WEEKENDS_HORIZON_TO_TRACK * 3
 
     def test_creates_every_weekend_for_every_automatic_route(self, weekend_db):
         scheduler.discover_new_weekends()
@@ -224,7 +225,8 @@ class TestDiscoverNewWeekends:
         routes = {(r["origin"], r["destination"]): r["topic_id"] for r in scheduler.AUTO_ROUTES}
         for s in searches:
             assert routes[(s.origin, s.destination)] == s.telegram_topic_id
-            assert s.return_date.date() - s.departure_date.date() == timedelta(days=1)
+            assert s.return_date.date() - s.departure_date.date() in (
+                timedelta(days=1), timedelta(days=2))
             assert s.active is True
             assert s.flight_key == build_flight_key(s)           # chiave leggibile assegnata
         assert len({s.flight_key for s in searches}) == len(searches)   # tutte distinte
