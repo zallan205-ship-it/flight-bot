@@ -119,6 +119,9 @@ class RedPeriodCalibration(Base):
 # e' noto con certezza (decisione Alexander 2026-12-18, Opzione A).
 ALERT_TYPE_ORDINARY = "ordinary"
 ALERT_TYPE_CROSS_SOURCE = "cross_source"
+# Prezzo obiettivo raggiunto (Fase 3): livello anti-spam dedicato, vedi
+# alerts._target_alert_allowed.
+ALERT_TYPE_TARGET = "target"
 
 
 class AlertSent(Base):
@@ -205,3 +208,21 @@ class AutoRouteConfig(Base):
             "schema_key", "leg_key", name="uq_auto_route_config_schema_leg"
         ),
     )
+
+
+class AlertConfig(Base):
+    """Soglie alert configurabili da Telegram (Fase 3).
+
+    Una riga per chiave modificata da /soglie (drop_pct, rise_pct,
+    cross_source_pct, target_price_eur); le chiavi senza riga usano i
+    default in alert_thresholds.py, il reset cancella tutte le righe.
+    Tabella nuova creata da create_all: migrazione additive, nessuna
+    tabella esistente alterata.
+    """
+    __tablename__ = "alert_config"
+
+    id = Column(Integer, primary_key=True)
+    key = Column(String(32), unique=True, nullable=False)
+    value = Column(Float, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow,
+                        onupdate=datetime.utcnow)

@@ -17,6 +17,17 @@ riallineate subito (quelle esistenti con stessi giorni sono riusate con
 storico intatto, le automatiche future fuori configurazione disattivate,
 promosse escluse).
 
+Soglie alert (default, modificabili da Telegram con `/soglie`): calo 5%
+(stessa fonte), rincaro 5% (solo manuali/promossi), calo forte
+cross-source 20% (o minimo storico), prezzo obiettivo 50€ con alert
+immediato a prezzo <= obiettivo (anti-spam per livello: nuovo alert solo
+se scende ulteriormente, o dopo risalita sopra obiettivo e ridiscesa).
+`/soglie` mostra la configurazione, `/soglie calo 7,5` / `/soglie
+obiettivo 45` la modificano, `/soglie reset` ripristina i default. Solo
+nel gruppo configurato; configurazione persistente su DB. Gli alert
+delle ricerche automatiche non promosse hanno il pulsante "⭐ Promuovi",
+che le trasforma in monitoraggio completo come `/monitora CHIAVE`.
+
 Fonti prezzi (decisione 2026-12-18): weekend automatici PSA-CAG Ryanair
 con fallback Google Flights (`fast-flights`); `/cerca` Ryanair con
 fallback SerpApi; monitoraggi manuali su altre tratte SerpApi (piano
@@ -30,8 +41,9 @@ su eDreams quando arriva un alert.
 ## Struttura
 
 ```
-config.py        # rotte, topic Telegram, periodi rossi di default, soglie
+config.py        # rotte, topic Telegram, periodi rossi di default
 auto_routes.py    # tratte automatiche configurabili (default, generazione, sync)
+alert_thresholds.py # soglie alert configurabili (default, validazione, DB)
 models.py         # schema DB (SQLAlchemy)
 db.py              # connessione/sessione DB
 scrapers/
