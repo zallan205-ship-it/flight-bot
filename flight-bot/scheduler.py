@@ -27,7 +27,7 @@ from config import (
     AUTO_ROUTES, WEEKENDS_HORIZON_TO_TRACK,
     SCRAPE_INTERVAL_MINUTES_AUTO, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
 )
-from auto_routes import load_config, sync_auto_searches
+from auto_routes import config_sync_guard, load_config, sync_auto_searches
 from db import SessionLocal
 from models import (MonitoredSearch, PriceSnapshot, MonitorType,
                     SerpApiManualAttempt)
@@ -52,15 +52,19 @@ def discover_new_weekends():
     """
     session = SessionLocal()
     try:
-        stats = sync_auto_searches(
-            session,
-            load_config(session),
-            WEEKENDS_HORIZON_TO_TRACK,
-            {(route["origin"], route["destination"]): route["topic_id"]
-             for route in AUTO_ROUTES},
-            red_period_finder=_find_red_period,
-        )
-        session.commit()
+        # Stessa serializzazione di /automatiche: config caricata e commit
+        # dentro la guardia, cosi' una modifica concorrente non viene
+        # sovrascritta da una configurazione caricata prima.
+        with config_sync_guard():
+            stats = sync_auto_searches(
+                session,
+                load_config(session),
+                WEEKENDS_HORIZON_TO_TRACK,
+                {(route["origin"], route["destination"]): route["topic_id"]
+                 for route in AUTO_ROUTES},
+                red_period_finder=_find_red_period,
+            )
+            session.commit()
         logger.info(
             "discover_new_weekends: sincronizzazione completata "
             "(create %d, riusate %d, disattivate %d)",
@@ -341,6 +345,33 @@ def _release_serpapi_daily_attempt(search_id: int) -> None:
         session.close()
 
 
+def _search_fingerprint(search: MonitoredSearch) -> tuple:
+    """Identita' dei filtri con cui una richiesta viene lanciata.
+
+    Se /automatiche cambia fasce (o disattiva) la ricerca mentre lo
+    scraper e' in volo, il risultato appartiene alla vecchia fascia e
+    va scartato: _store_result confronta questa impronta con lo stato
+    committato prima di salvare/alertare.
+    """
+    fields = (
+        "active", "origin", "destination", "departure_date", "return_date",
+        "monitor_type", "earliest_departure_hour", "latest_departure_hour",
+        "earliest_return_hour", "latest_return_hour",
+        "earliest_departure_minute", "latest_departure_minute",
+        "earliest_return_minute", "latest_return_minute",
+    )
+    return tuple(getattr(search, field, None) for field in fields)
+
+
+def _refresh_search(session, search: MonitoredSearch) -> None:
+    """Rilegge la ricerca dal DB (expire_on_commit=False la lascerebbe
+    con le fasce vecchie dopo una modifica /automatiche concorrente)."""
+    try:
+        session.expire(search)
+    except Exception:
+        pass
+
+
 async def _scrape_search(session, search: MonitoredSearch):
     """
     UNA chiamata allo scraper per la ricerca (puo' sollevare ScraperError).
@@ -388,8 +419,21 @@ async def _scrape_search(session, search: MonitoredSearch):
     )
 
 
-async def _store_result(session, bot: Bot, search: MonitoredSearch, result) -> None:
-    """Risposta valida: salva lo snapshot e invia l'eventuale alert di prezzo."""
+async def _store_result(session, bot: Bot, search: MonitoredSearch, result,
+                        expected_fingerprint=None) -> None:
+    """Risposta valida: salva lo snapshot e invia l'eventuale alert di prezzo.
+
+    Se nel frattempo /automatiche ha cambiato fasce o disattivato la
+    ricerca, il risultato e' di una fascia superata: si scarta senza
+    snapshot ne' alert (lo storico gia' salvato resta).
+    """
+    if expected_fingerprint is not None:
+        _refresh_search(session, search)
+        if _search_fingerprint(search) != expected_fingerprint:
+            logger.info(
+                "Risultato scartato per search_id=%s: fasce cambiate o "
+                "ricerca disattivata durante lo scraping", search.id)
+            return
     if result is None:
         # Volo non ancora "rilasciato" dalla compagnia, o nessun risultato
         # nella fascia oraria richiesta.
@@ -464,6 +508,8 @@ async def _run_pass(session, bot: Bot, searches: list[MonitoredSearch], *, cycle
                             "Monitoraggio manuale %s gia' controllato oggi "
                             "via SerpApi: salto", search.flight_key)
                         continue
+                _refresh_search(session, search)
+                fingerprint = _search_fingerprint(search)
                 result = await _scrape_search(session, search)
             except ScraperError as error:
                 if getattr(error, "requests_sent", None) == 0:
@@ -498,7 +544,8 @@ async def _run_pass(session, bot: Bot, searches: list[MonitoredSearch], *, cycle
             search_id=search.id, attempt=attempt,
         ):
             try:
-                await _store_result(session, bot, search, result)
+                await _store_result(session, bot, search, result,
+                                    expected_fingerprint=fingerprint)
             except Exception as error:
                 emit_exception("unexpected_scheduler_exception", error, stage="store_or_alert")
                 logger.exception(

@@ -20,11 +20,37 @@ applica esattamente anche se la configurazione cambia dopo.
 Questo modulo non importa config.py (niente variabili d'ambiente):
 topic Telegram e periodi rossi gli vengono passati da scheduler/bot.
 """
+import asyncio
+import threading
 import unicodedata
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from models import AutoRouteConfig, MonitoredSearch, MonitorType, build_flight_key
+
+# Serializza discovery giornaliera e modifiche /automatiche (edit/reset):
+# senza, la discovery puo' caricare la vecchia configurazione e, dopo il
+# commit di una modifica, riscrivere le fasce vecchie sulle ricerche.
+# Va tenuto da prima di load_config fino al commit incluso.
+_config_sync_lock = threading.Lock()
+
+
+@contextmanager
+def config_sync_guard():
+    with _config_sync_lock:
+        yield
+
+
+@asynccontextmanager
+async def config_sync_guard_async():
+    """Come config_sync_guard, ma l'attesa non blocca l'event loop."""
+    await asyncio.to_thread(_config_sync_lock.acquire)
+    try:
+        yield
+    finally:
+        _config_sync_lock.release()
+
 
 WEEKDAY_NAMES = [
     "lunedì", "martedì", "mercoledì", "giovedì",

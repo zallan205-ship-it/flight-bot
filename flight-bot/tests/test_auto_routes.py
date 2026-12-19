@@ -488,8 +488,11 @@ def test_google_minute_window_post_filters_options():
             "PSA", "CAG", datetime(2026, 12, 21), direct_only=True,
             earliest_minute=5 * 60, latest_minute=7 * 60 + 30)
     assert [(o.price_eur, o.time) for o in options] == [(40.0, "06:00")]
-    # La query a Google chiede le ore contenenti i limiti (5 e 7).
-    assert build.call_args.args[3:] == (5, 7)
+    # Query allargata: ora contenente il limite inferiore (5) e un'ora
+    # oltre quella del limite superiore (7 -> 8), perche' la semantica
+    # Google di latest_departure_hour non e' verificata; il taglio
+    # esatto 05:00-07:30 resta il post-filtro locale qui sopra.
+    assert build.call_args.args[3:] == (5, 8)
 
 
 def test_serpapi_minute_window_filter():
@@ -504,3 +507,50 @@ def test_serpapi_minute_window_filter():
                                earliest_minute=5 * 60,
                                latest_minute=7 * 60 + 30)
     assert [o.departure_time for o in filtered] == ["06:00"]
+
+
+# ------------------------------------------------- review CodeRabbit PR #17
+
+def test_config_sync_guard_serializes_discovery_and_edits():
+    import threading
+    acquired = []
+    with auto_routes.config_sync_guard():
+        def try_acquire():
+            with auto_routes.config_sync_guard():
+                acquired.append(True)
+        thread = threading.Thread(target=try_acquire)
+        thread.start()
+        thread.join(timeout=0.3)
+        assert acquired == []          # discovery/modifica in corso: attende
+    thread.join(timeout=2)
+    assert acquired == [True]
+
+
+def test_store_result_discards_superseded_window(session):
+    import scheduler
+    search = MonitoredSearch(
+        flight_key="PSA-CAG-2026-12-21-2026-12-28", origin="PSA",
+        destination="CAG", departure_date=datetime(2026, 12, 21),
+        return_date=datetime(2026, 12, 28), monitor_type=MonitorType.AUTO_WEEKEND,
+        active=True, telegram_topic_id=11,
+        latest_departure_minute=8 * 60)
+    session.add(search)
+    session.commit()
+    fingerprint = scheduler._search_fingerprint(search)
+    # /automatiche restringe la fascia mentre lo scraper e' in volo.
+    search.latest_departure_minute = 7 * 60 + 30
+    session.commit()
+    result = SimpleNamespace(source="ryanair", price_eur=19.99,
+                             departure_time="07:45", return_time="06:00")
+    asyncio.run(scheduler._store_result(
+        session, Mock(), search, result, expected_fingerprint=fingerprint))
+    assert session.query(PriceSnapshot).count() == 0
+
+    # Fascia invariata: il risultato viene salvato.
+    fingerprint = scheduler._search_fingerprint(search)
+    with patch.object(scheduler, "maybe_send_alert",
+                      new=Mock(side_effect=lambda *a, **k: asyncio.sleep(0))):
+        asyncio.run(scheduler._store_result(
+            session, Mock(), search, result,
+            expected_fingerprint=fingerprint))
+    assert session.query(PriceSnapshot).count() == 1

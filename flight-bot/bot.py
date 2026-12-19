@@ -34,7 +34,8 @@ from config import (
     SEARCH_MAX_OPTIONS, SEARCH_TIME_WINDOW_HOURS, WEEKENDS_HORIZON_TO_TRACK,
 )
 from auto_routes import (
-    LEG_LABELS, SCHEMAS, LegConfig, format_config, load_config,
+    LEG_LABELS, SCHEMAS, LegConfig, config_sync_guard_async, format_config,
+    load_config,
     parse_weekday, parse_window, reset_config, save_leg, sync_auto_searches,
 )
 from db import SessionLocal
@@ -414,6 +415,13 @@ async def automatiche(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     args = [arg.strip().lower() for arg in (context.args or [])]
+    # Serializza con la discovery giornaliera: config caricata, sync e
+    # commit dentro la stessa guardia (vedi auto_routes.config_sync_guard).
+    async with config_sync_guard_async():
+        await _automatiche_locked(update, args)
+
+
+async def _automatiche_locked(update: Update, args: list[str]):
     session = SessionLocal()
     try:
         try:

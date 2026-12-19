@@ -440,7 +440,11 @@ def search_leg(origin: str, destination: str, date: datetime,
     # quello orario: la query chiede l'ora che lo contiene.
     query_earliest_hour = (earliest_minute // 60
                            if earliest_minute is not None else earliest_hour)
-    query_latest_hour = (latest_minute // 60
+    # Limite superiore allargato di un'ora: non e' verificato se Google
+    # tratti latest_departure_hour=7 come entro le 07:00 o le 07:59, e
+    # con 07:00 i voli 07:15/07:30 (fascia default lunedi') sparirebbero
+    # prima del post-filtro locale, che resta il taglio esatto.
+    query_latest_hour = (min(23, latest_minute // 60 + 1)
                          if latest_minute is not None else latest_hour)
     query = _build_one_way_query(origin, destination, date,
                                  query_earliest_hour, query_latest_hour)
