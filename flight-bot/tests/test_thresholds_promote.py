@@ -26,7 +26,8 @@ import alerts
 import bot
 import db
 from alert_thresholds import (
-    DEFAULT_THRESHOLDS, KEY_DROP_PCT, KEY_TARGET_PRICE_EUR, Thresholds,
+    DEFAULT_THRESHOLDS, KEY_CROSS_SOURCE_PCT, KEY_DROP_PCT, KEY_RISE_PCT,
+    KEY_TARGET_PRICE_EUR, Thresholds,
     format_thresholds, load_thresholds, parse_value, reset_thresholds,
     save_threshold,
 )
@@ -128,7 +129,7 @@ def test_parse_value_invalid(token):
 
 
 @pytest.mark.parametrize("key,value", [
-    (KEY_DROP_PCT, 0), (KEY_DROP_PCT, -1), (KEY_DROP_PCT, 101),
+    (KEY_DROP_PCT, -1), (KEY_DROP_PCT, 101),
     (KEY_TARGET_PRICE_EUR, 0), (KEY_TARGET_PRICE_EUR, -50),
     ("sconosciuta", 5),
 ])
@@ -137,6 +138,16 @@ def test_save_threshold_validation(session, key, value):
         save_threshold(session, load_thresholds(session), key, value)
     session.rollback()
     assert session.query(AlertConfig).count() == 0
+
+
+@pytest.mark.parametrize("key", [KEY_DROP_PCT, KEY_RISE_PCT, KEY_CROSS_SOURCE_PCT])
+def test_zero_percentage_threshold_is_valid(session, key):
+    # Spec 0-100 inclusivo: 0% = alert a qualsiasi variazione nella
+    # direzione giusta; solo il prezzo obiettivo deve essere > 0.
+    updated = save_threshold(session, load_thresholds(session), key, 0)
+    session.commit()
+    assert updated.value_for(key) == 0
+    assert load_thresholds(session).value_for(key) == 0
 
 
 def test_load_thresholds_rejects_invalid_db_row(session):
@@ -393,7 +404,8 @@ def test_soglie_command_show_change_reset(session):
     (["calo", "5", "extra"], "Servono nome"),
     (["vento", "5"], "Soglia non valida"),
     (["calo", "abc"], "Valore non valido"),
-    (["calo", "0"], "maggiore di"),
+    (["calo", "-1"], "almeno"),
+    (["obiettivo", "0"], "maggiore di"),
     (["obiettivo", "-10"], "maggiore di"),
     (["cross", "150"], "al massimo"),
 ])

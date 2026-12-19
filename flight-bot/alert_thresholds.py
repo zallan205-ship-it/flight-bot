@@ -43,8 +43,9 @@ LABELS = {
     KEY_TARGET_PRICE_EUR: "Prezzo obiettivo",
 }
 
-# Intervalli validi (estremi inclusi). Una soglia percentuale oltre il
-# 100% non ha senso per un calo; il prezzo obiettivo deve essere positivo.
+# Intervalli validi. Le soglie percentuali includono 0 (qualsiasi
+# variazione nella direzione giusta genera l'alert) e arrivano al 100%;
+# il prezzo obiettivo deve invece essere strettamente positivo.
 _RANGES = {
     KEY_DROP_PCT: (0.0, 100.0, "%"),
     KEY_RISE_PCT: (0.0, 100.0, "%"),
@@ -80,9 +81,12 @@ def validate_value(key: str, value: float) -> None:
             or not math.isfinite(value):
         raise ValueError(f"{LABELS[key]}: valore non valido.")
     low, high, unit = _RANGES[key]
-    if value <= low or value > high:
+    # Solo il prezzo obiettivo esclude lo zero; le percentuali lo includono.
+    below_low = value <= low if key == KEY_TARGET_PRICE_EUR else value < low
+    if below_low or value > high:
+        bound = "maggiore di" if key == KEY_TARGET_PRICE_EUR else "almeno"
         raise ValueError(
-            f"{LABELS[key]}: deve essere maggiore di {low:g}{unit} "
+            f"{LABELS[key]}: deve essere {bound} {low:g}{unit} "
             f"e al massimo {high:g}{unit}.")
 
 
