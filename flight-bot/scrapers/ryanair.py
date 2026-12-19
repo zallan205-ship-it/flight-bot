@@ -79,16 +79,30 @@ def _fetch_month(origin: str, destination: str, month: str) -> dict[str, dict]:
 
 
 def _leg(origin: str, destination: str, date: datetime,
-         earliest_hour: int | None, latest_hour: int | None):
-    """(prezzo, orario) del volo diretto più economico del giorno, o None."""
+         earliest_hour: int | None, latest_hour: int | None,
+         earliest_minute: int | None = None,
+         latest_minute: int | None = None):
+    """(prezzo, orario) del volo diretto più economico del giorno, o None.
+
+    Le fasce a minuto (minuti da mezzanotte, estremi inclusi) sono quelle
+    delle tratte automatiche configurabili: per ciascun lato, se presenti
+    sostituiscono il filtro orario storico e sono applicate esattamente.
+    """
     fares = _fetch_month(origin, destination, date.strftime("%Y-%m"))
     fare = fares.get(date.strftime("%Y-%m-%d"))
     if not fare:
         return None
     departure = datetime.fromisoformat(fare["departureDate"])
-    if earliest_hour is not None and departure.hour < earliest_hour:
+    departure_minute = departure.hour * 60 + departure.minute
+    if earliest_minute is not None:
+        if departure_minute < earliest_minute:
+            return None
+    elif earliest_hour is not None and departure.hour < earliest_hour:
         return None
-    if latest_hour is not None and departure.hour > latest_hour:
+    if latest_minute is not None:
+        if departure_minute > latest_minute:
+            return None
+    elif latest_hour is not None and departure.hour > latest_hour:
         return None
     return float(fare["price"]["value"]), departure.strftime("%H:%M")
 
@@ -99,6 +113,10 @@ def scrape_price(origin: str, destination: str, departure_date: datetime,
                  latest_departure_hour: int | None = None,
                  earliest_return_hour: int | None = None,
                  latest_return_hour: int | None = None,
+                 earliest_departure_minute: int | None = None,
+                 latest_departure_minute: int | None = None,
+                 earliest_return_minute: int | None = None,
+                 latest_return_minute: int | None = None,
                  direct_only: bool = True) -> ScrapedPrice | None:
     """Prezzo Ryanair diretto andata (+ ritorno), stessa interfaccia Google.
 
@@ -106,14 +124,16 @@ def scrape_price(origin: str, destination: str, departure_date: datetime,
     economico è fuori dalla fascia oraria richiesta).
     """
     outbound = _leg(origin, destination, departure_date,
-                    earliest_departure_hour, latest_departure_hour)
+                    earliest_departure_hour, latest_departure_hour,
+                    earliest_departure_minute, latest_departure_minute)
     if outbound is None:
         return None
     price, departure_time = outbound
     return_time = None
     if return_date is not None:
         inbound = _leg(destination, origin, return_date,
-                       earliest_return_hour, latest_return_hour)
+                       earliest_return_hour, latest_return_hour,
+                       earliest_return_minute, latest_return_minute)
         if inbound is None:
             return None
         price += inbound[0]

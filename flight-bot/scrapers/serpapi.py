@@ -298,15 +298,26 @@ def _parse_options(payload: dict) -> list[_Option]:
 
 
 def _filter(options: list[_Option], direct_only: bool,
-            earliest_hour: int | None, latest_hour: int | None) -> list[_Option]:
+            earliest_hour: int | None, latest_hour: int | None,
+            earliest_minute: int | None = None,
+            latest_minute: int | None = None) -> list[_Option]:
+    # Per ciascun lato, il limite a minuto (tratte automatiche) sostituisce
+    # quello orario, come nelle altre fonti.
     result = []
     for option in options:
         if direct_only and option.stops != 0:
             continue
         hour = int(option.departure_time[:2])
-        if earliest_hour is not None and hour < earliest_hour:
+        minute = hour * 60 + int(option.departure_time[3:5])
+        if earliest_minute is not None:
+            if minute < earliest_minute:
+                continue
+        elif earliest_hour is not None and hour < earliest_hour:
             continue
-        if latest_hour is not None and hour > latest_hour:
+        if latest_minute is not None:
+            if minute > latest_minute:
+                continue
+        elif latest_hour is not None and hour > latest_hour:
             continue
         result.append(option)
     return result
@@ -314,7 +325,9 @@ def _filter(options: list[_Option], direct_only: bool,
 
 def _round_trip(origin, destination, departure_date, return_date,
                 direct_only, earliest_departure_hour, latest_departure_hour,
-                earliest_return_hour, latest_return_hour):
+                earliest_return_hour, latest_return_hour,
+                earliest_departure_minute=None, latest_departure_minute=None,
+                earliest_return_minute=None, latest_return_minute=None):
     """(andata scelta, opzioni ritorno) o None se nessun volo valido.
 
     Prima richiesta: andate con prezzo totale. Seconda richiesta con il
@@ -324,7 +337,8 @@ def _round_trip(origin, destination, departure_date, return_date,
     payload = _fetch(_params(origin, destination, departure_date,
                              return_date, direct_only))
     outbound = _filter(_parse_options(payload), direct_only,
-                       earliest_departure_hour, latest_departure_hour)
+                       earliest_departure_hour, latest_departure_hour,
+                       earliest_departure_minute, latest_departure_minute)
     if not outbound:
         return None
     chosen = outbound[0]
@@ -337,7 +351,8 @@ def _round_trip(origin, destination, departure_date, return_date,
         origin, destination, departure_date, return_date, direct_only,
         departure_token=chosen.departure_token))
     returns = _filter(_parse_options(return_payload), direct_only,
-                      earliest_return_hour, latest_return_hour)
+                      earliest_return_hour, latest_return_hour,
+                      earliest_return_minute, latest_return_minute)
     if not returns:
         return None
     return chosen, returns
@@ -350,6 +365,10 @@ def scrape_price(origin: str, destination: str, departure_date: datetime,
                  latest_departure_hour: int | None = None,
                  earliest_return_hour: int | None = None,
                  latest_return_hour: int | None = None,
+                 earliest_departure_minute: int | None = None,
+                 latest_departure_minute: int | None = None,
+                 earliest_return_minute: int | None = None,
+                 latest_return_minute: int | None = None,
                  direct_only: bool = False) -> ScrapedPrice | None:
     """Prezzo SerpApi piu' economico, stessa interfaccia Google/Ryanair.
 
@@ -360,7 +379,8 @@ def scrape_price(origin: str, destination: str, departure_date: datetime,
         payload = _fetch(_params(origin, destination, departure_date,
                                  None, direct_only))
         options = _filter(_parse_options(payload), direct_only,
-                          earliest_departure_hour, latest_departure_hour)
+                          earliest_departure_hour, latest_departure_hour,
+                          earliest_departure_minute, latest_departure_minute)
         if not options:
             return None
         best = options[0]
@@ -373,7 +393,9 @@ def scrape_price(origin: str, destination: str, departure_date: datetime,
     result = _round_trip(origin, destination, departure_date, return_date,
                          direct_only, earliest_departure_hour,
                          latest_departure_hour, earliest_return_hour,
-                         latest_return_hour)
+                         latest_return_hour, earliest_departure_minute,
+                         latest_departure_minute, earliest_return_minute,
+                         latest_return_minute)
     if result is None:
         return None
     outbound, returns = result

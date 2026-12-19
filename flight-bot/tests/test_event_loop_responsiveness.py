@@ -568,7 +568,7 @@ class TestApplicationLifecycle:
         assert failing_step in order
 
 
-def test_auto_weekend_searches_have_no_time_filters():
+def test_auto_weekend_searches_use_stored_time_windows():
     search = SimpleNamespace(
         id=23,
         origin="PSA",
@@ -578,8 +578,12 @@ def test_auto_weekend_searches_have_no_time_filters():
         monitor_type=MonitorType.AUTO_WEEKEND,
         earliest_departure_hour=17,
         latest_departure_hour=None,
-        earliest_return_hour=17,
-        latest_return_hour=None,
+        earliest_return_hour=5,
+        latest_return_hour=7,
+        earliest_departure_minute=17 * 60,
+        latest_departure_minute=None,
+        earliest_return_minute=5 * 60,
+        latest_return_minute=7 * 60 + 30,
     )
     session = MagicMock()
     run_scrape = AsyncMock(return_value=None)
@@ -593,8 +597,13 @@ def test_auto_weekend_searches_have_no_time_filters():
 
     assert run_scrape.await_count == 1
     kwargs = run_scrape.await_args.kwargs
-    assert kwargs["earliest_departure_hour"] is None
+    # Fasce salvate sulla ricerca (configurazione /automatiche), a minuto.
+    assert kwargs["earliest_departure_hour"] == 17
     assert kwargs["latest_departure_hour"] is None
-    assert kwargs["earliest_return_hour"] is None
-    assert kwargs["latest_return_hour"] is None
+    assert kwargs["earliest_return_hour"] == 5
+    assert kwargs["latest_return_hour"] == 7
+    assert kwargs["earliest_departure_minute"] == 17 * 60
+    assert kwargs["latest_departure_minute"] is None
+    assert kwargs["earliest_return_minute"] == 5 * 60
+    assert kwargs["latest_return_minute"] == 7 * 60 + 30
     assert kwargs["direct_only"] is True

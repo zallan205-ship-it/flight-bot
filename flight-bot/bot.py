@@ -13,6 +13,14 @@ Comandi Telegram per la gestione dei monitoraggi.
 
   /elenco
       Elenca i monitoraggi manuali attivi, con la loro chiave.
+
+  /automatiche
+      Mostra giorni e fasce orarie delle tratte automatiche (weekend a
+      Pisa e a Cagliari). Con argomenti le modifica, es.
+      /automatiche pisa ritorno lunedi 05:00-07:30
+      /automatiche cagliari andata1 venerdi 17:00-
+      /automatiche reset  (ripristina i default)
+      Solo nel gruppo configurato (TELEGRAM_CHAT_ID).
 """
 import logging
 import re
@@ -21,7 +29,14 @@ from datetime import datetime
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
 
-from config import TELEGRAM_BOT_TOKEN, TOPIC_MANUAL, SEARCH_MAX_OPTIONS, SEARCH_TIME_WINDOW_HOURS
+from config import (
+    AUTO_ROUTES, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TOPIC_MANUAL,
+    SEARCH_MAX_OPTIONS, SEARCH_TIME_WINDOW_HOURS, WEEKENDS_HORIZON_TO_TRACK,
+)
+from auto_routes import (
+    LEG_LABELS, SCHEMAS, LegConfig, format_config, load_config,
+    parse_weekday, parse_window, reset_config, save_leg, sync_auto_searches,
+)
 from db import SessionLocal
 from models import MonitoredSearch, MonitorType, build_flight_key
 from calibration import _find_red_period
@@ -358,11 +373,157 @@ async def gestisci_selezione(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await query.edit_message_text(msg)
 
 
+AUTOMATICHE_USAGE = (
+    "Uso:\n"
+    "/automatiche — mostra la configurazione attuale\n"
+    "/automatiche pisa andata sabato 14:00-\n"
+    "/automatiche pisa ritorno lunedi 05:00-07:30\n"
+    "/automatiche cagliari andata1 venerdi 17:00-\n"
+    "/automatiche cagliari andata2 sabato tutto\n"
+    "/automatiche cagliari ritorno domenica 12:00-\n"
+    "/automatiche reset — ripristina i default\n"
+    "Puoi cambiare solo il giorno o solo la fascia "
+    "(es. /automatiche pisa ritorno 05:00-07:30). "
+    "Fasce: 14:00- dalle 14:00, -07:30 entro le 07:30, "
+    "05:00-07:30, tutto nessun limite."
+)
+
+
+def _sync_after_config_change(session, config):
+    return sync_auto_searches(
+        session, config, WEEKENDS_HORIZON_TO_TRACK,
+        {(route["origin"], route["destination"]): route["topic_id"]
+         for route in AUTO_ROUTES},
+        red_period_finder=_find_red_period,
+    )
+
+
+async def automatiche(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Mostra/modifica giorni e fasce delle tratte automatiche.
+
+    Solo nel gruppo configurato: e' l'unico riferimento di autorizzazione
+    esistente (nessun elenco utenti nel bot). Le modifiche sono salvate
+    su DB e le ricerche automatiche vengono riallineate subito, nella
+    stessa transazione: se la sincronizzazione fallisce, non resta una
+    configurazione salvata a meta'.
+    """
+    chat = update.effective_chat
+    if chat is None or chat.id != TELEGRAM_CHAT_ID:
+        await update.message.reply_text(
+            "Questo comando è disponibile solo nel gruppo configurato del bot.")
+        return
+
+    args = [arg.strip().lower() for arg in (context.args or [])]
+    session = SessionLocal()
+    try:
+        try:
+            config = load_config(session)
+        except ValueError as error:
+            logger.exception("Configurazione automatiche non valida su DB")
+            await update.message.reply_text(f"⚠️ {error}")
+            return
+
+        if not args:
+            await update.message.reply_text(
+                f"{format_config(config)}\n\n{AUTOMATICHE_USAGE}")
+            return
+
+        if args in (["reset"], ["ripristina"], ["default"]):
+            config = reset_config(session)
+            stats = _sync_after_config_change(session, config)
+            session.commit()
+            await update.message.reply_text(
+                "Configurazione automatiche ripristinata ai default.\n\n"
+                f"{format_config(config)}\n\n"
+                f"Ricerche riallineate: {stats['created']} create, "
+                f"{stats['reused']} riusate, {stats['deactivated']} disattivate.")
+            return
+
+        if len(args) < 3:
+            await update.message.reply_text(
+                "⚠️ Servono schema, tratta e almeno un giorno o una fascia.\n\n"
+                f"{AUTOMATICHE_USAGE}")
+            return
+
+        schema_key, leg_key = args[0], args[1].replace("-", "").replace("_", "")
+        schema = SCHEMAS.get(schema_key)
+        if schema is None:
+            await update.message.reply_text(
+                f"⚠️ Schema non valido: '{args[0]}'. Usa 'pisa' o 'cagliari'.\n\n"
+                f"{AUTOMATICHE_USAGE}")
+            return
+        valid_legs = (*schema.outbound_legs, schema.return_leg)
+        if leg_key not in valid_legs:
+            choices = ", ".join(valid_legs)
+            hint = (" Per Cagliari specifica andata1 (venerdì sera) o "
+                    "andata2 (sabato)." if leg_key == "andata"
+                    and schema_key == "cagliari" else "")
+            await update.message.reply_text(
+                f"⚠️ Tratta non valida per {schema.label}: '{args[1]}'. "
+                f"Usa: {choices}.{hint}\n\n{AUTOMATICHE_USAGE}")
+            return
+
+        current = config[schema_key][leg_key]
+        weekday = current.weekday
+        earliest, latest = current.earliest_minute, current.latest_minute
+        seen_weekday = seen_window = False
+        for token in args[2:]:
+            parsed_weekday = parse_weekday(token)
+            if parsed_weekday is not None:
+                if seen_weekday:
+                    await update.message.reply_text(
+                        "⚠️ Hai indicato due giorni: indicane uno solo.\n\n"
+                        f"{AUTOMATICHE_USAGE}")
+                    return
+                weekday = parsed_weekday
+                seen_weekday = True
+                continue
+            try:
+                earliest, latest = parse_window(token)
+            except ValueError as error:
+                await update.message.reply_text(
+                    f"⚠️ {error}\n\n{AUTOMATICHE_USAGE}")
+                return
+            if seen_window:
+                await update.message.reply_text(
+                    "⚠️ Hai indicato due fasce orarie: indicane una sola.\n\n"
+                    f"{AUTOMATICHE_USAGE}")
+                return
+            seen_window = True
+
+        try:
+            config = save_leg(
+                session, config, schema_key, leg_key,
+                LegConfig(weekday=weekday, earliest_minute=earliest,
+                          latest_minute=latest))
+        except ValueError as error:
+            session.rollback()
+            await update.message.reply_text(f"⚠️ {error}\n\n{AUTOMATICHE_USAGE}")
+            return
+
+        stats = _sync_after_config_change(session, config)
+        session.commit()
+        await update.message.reply_text(
+            f"✅ {schema.label}, {LEG_LABELS[leg_key]} aggiornata.\n\n"
+            f"{format_config(config)}\n\n"
+            f"Ricerche riallineate: {stats['created']} create, "
+            f"{stats['reused']} riusate, {stats['deactivated']} disattivate.")
+    except Exception:
+        session.rollback()
+        logger.exception("Comando /automatiche fallito")
+        await update.message.reply_text(
+            "Non sono riuscito ad aggiornare le tratte automatiche. "
+            "Riprova più tardi.")
+    finally:
+        session.close()
+
+
 def build_application() -> Application:
     application = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
     application.add_handler(CommandHandler("monitora", monitora))
     application.add_handler(CommandHandler("elenco", elenco))
     application.add_handler(CommandHandler("cerca", cerca))
+    application.add_handler(CommandHandler("automatiche", automatiche))
     application.add_handler(CallbackQueryHandler(gestisci_selezione, pattern=r"^sel\|"))
 
     # Registra i comandi per il menu "/" di Telegram (autocomplete con
@@ -373,6 +534,7 @@ def build_application() -> Application:
             ("monitora", "Nuovo monitoraggio manuale, o /monitora CHIAVE per promuoverne uno"),
             ("cerca", "Cerca voli senza scali con prezzo attuale e scegline uno da monitorare"),
             ("elenco", "Elenca i monitoraggi manuali/promossi attivi"),
+            ("automatiche", "Mostra/modifica giorni e fasce delle tratte automatiche"),
         ])
 
     application.post_init = _register_commands

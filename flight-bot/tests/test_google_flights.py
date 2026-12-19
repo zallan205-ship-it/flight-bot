@@ -363,7 +363,7 @@ def _leg_router(table):
     usa la data sbagliata, il test fallisce invece di passare per caso.
     """
     def fake(origin, destination, date, earliest_hour=None, latest_hour=None,
-             direct_only=False, max_results=None):
+             direct_only=False, max_results=None, **kwargs):
         return table[(origin, destination, date)]
     return fake
 

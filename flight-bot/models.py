@@ -57,6 +57,15 @@ class MonitoredSearch(Base):
     latest_departure_hour = Column(Integer, nullable=True)
     earliest_return_hour = Column(Integer, nullable=True)
     latest_return_hour = Column(Integer, nullable=True)
+    # Fasce a precisione di minuto (minuti da mezzanotte, estremi inclusi),
+    # copiate dalla configurazione delle tratte automatiche (auto_routes.py)
+    # sulle ricerche AUTO_WEEKEND: es. ritorno lunedi' 05:00-07:30 non e'
+    # esprimibile con le sole colonne orarie. NULL = nessun limite su quel
+    # lato (o ricerca manuale, che usa le sole colonne orarie).
+    earliest_departure_minute = Column(Integer, nullable=True)
+    latest_departure_minute = Column(Integer, nullable=True)
+    earliest_return_minute = Column(Integer, nullable=True)
+    latest_return_minute = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     price_snapshots = relationship("PriceSnapshot", back_populates="search")
@@ -166,3 +175,33 @@ def build_flight_key(search: MonitoredSearch) -> str:
     if search.id is None:
         raise ValueError("build_flight_key richiede un MonitoredSearch già salvato (con id)")
     return f"{search.origin}{search.destination}{search.id:04d}"
+
+
+class AutoRouteConfig(Base):
+    """Configurazione persistente delle tratte automatiche (Fase 3).
+
+    Una riga per tratta modificata da Telegram (/automatiche): schema
+    (pisa/cagliari), tratta (andata/andata1/andata2/ritorno), giorno
+    della settimana (0=lunedi') e fascia oraria in minuti da mezzanotte
+    (NULL = nessun limite). Le tratte senza riga usano i default in
+    auto_routes.py; il reset cancella tutte le righe. Tabella nuova
+    creata da create_all: migrazione additive, nessuna tabella esistente
+    alterata (le colonne *_minute su monitored_search sono aggiunte in
+    modo idempotente da db.init_db).
+    """
+    __tablename__ = "auto_route_config"
+
+    id = Column(Integer, primary_key=True)
+    schema_key = Column(String(16), nullable=False)
+    leg_key = Column(String(16), nullable=False)
+    weekday = Column(Integer, nullable=False)
+    earliest_minute = Column(Integer, nullable=True)
+    latest_minute = Column(Integer, nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow,
+                        onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "schema_key", "leg_key", name="uq_auto_route_config_schema_leg"
+        ),
+    )

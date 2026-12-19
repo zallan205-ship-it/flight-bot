@@ -1,8 +1,21 @@
 # Flight Bot
 
 Bot Telegram che monitora i prezzi dei voli Pisa-Cagliari/Cagliari-Pisa nei
-weekend (partenza sabato sera, ritorno domenica sera) più eventuali
-monitoraggi manuali su date specifiche, e avvisa quando il prezzo scende.
+weekend più eventuali monitoraggi manuali su date specifiche, e avvisa
+quando il prezzo scende.
+
+Tratte automatiche (default, modificabili da Telegram con `/automatiche`):
+weekend a Pisa — andata CAG→PSA sabato dalle 14:00, ritorno PSA→CAG lunedì
+05:00-07:30; weekend a Cagliari — andata PSA→CAG venerdì dalle 17:00 oppure
+sabato tutto il giorno (due combinazioni), ritorno CAG→PSA domenica dalle
+12:00. Orizzonte 52 settimane (156 ricerche automatiche), soli voli diretti.
+`/automatiche` mostra la configurazione, `/automatiche pisa ritorno lunedi
+05:00-07:30` la modifica (giorno e/o fascia, es. `14:00-`, `-07:30`,
+`tutto`), `/automatiche reset` ripristina i default. Solo nel gruppo
+configurato; la configurazione è persistente su DB e le ricerche vengono
+riallineate subito (quelle esistenti con stessi giorni sono riusate con
+storico intatto, le automatiche future fuori configurazione disattivate,
+promosse escluse).
 
 Fonti prezzi (decisione 2026-12-18): weekend automatici PSA-CAG Ryanair
 con fallback Google Flights (`fast-flights`); `/cerca` Ryanair con
@@ -18,6 +31,7 @@ su eDreams quando arriva un alert.
 
 ```
 config.py        # rotte, topic Telegram, periodi rossi di default, soglie
+auto_routes.py    # tratte automatiche configurabili (default, generazione, sync)
 models.py         # schema DB (SQLAlchemy)
 db.py              # connessione/sessione DB
 scrapers/
@@ -170,7 +184,8 @@ chiavi, formattazione messaggi) — non solo verificata sintatticamente.
 - I weekend automatici NON applicano nessun filtro orario: partenza del sabato
   e ritorno della domenica sono accettati a qualsiasi orario. Resta attivo il
   vincolo dei soli voli diretti. L'orario effettivo del volo viene mostrato
-  nell'alert.
+  nell'alert. (Superato dalle tratte automatiche configurabili in testa al
+  README: ora valgono le fasce di `/automatiche`.)
 - I monitoraggi manuali (`/monitora ORIGINE DESTINAZIONE DATA`) NON applicano
   nessun filtro orario: coprono tutti i voli disponibili in quella data.
 - **Punto non verificabile da qui**: per le ricerche andata+ritorno, l'orario

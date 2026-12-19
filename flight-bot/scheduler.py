@@ -1,8 +1,9 @@
 """
 Scheduler principale (APScheduler). Tre job:
 
-1. discover_new_weekends (giornaliero): genera i MonitoredSearch per i prossimi
-   weekend PSA-CAG/CAG-PSA man mano che rientrano nell'orizzonte di tracking.
+1. discover_new_weekends (giornaliero): allinea i MonitoredSearch automatici
+   (weekend a Pisa e a Cagliari, giorni/fasce configurabili da /automatiche,
+   vedi auto_routes.py) all'orizzonte di tracking.
    Questo è anche il punto in cui, appena una compagnia "rilascia" un volo per
    una nuova data (cioè appena Google Flights/eDreams iniziano a restituire un
    prezzo invece di "nessun volo trovato"), la ricerca passa da assente a
@@ -17,19 +18,19 @@ import asyncio
 import logging
 import random
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from telegram import Bot
 
 from config import (
-    AUTO_ROUTES, WEEKEND_DEPARTURE_WEEKDAY, WEEKEND_DEPARTURE_MIN_HOUR,
-    WEEKEND_RETURN_WEEKDAY, WEEKEND_RETURN_MIN_HOUR, WEEKENDS_HORIZON_TO_TRACK,
+    AUTO_ROUTES, WEEKENDS_HORIZON_TO_TRACK,
     SCRAPE_INTERVAL_MINUTES_AUTO, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
 )
+from auto_routes import load_config, sync_auto_searches
 from db import SessionLocal
 from models import (MonitoredSearch, PriceSnapshot, MonitorType,
-                    SerpApiManualAttempt, build_flight_key)
+                    SerpApiManualAttempt)
 from scrape_runner import run_scrape
 from scrapers.google_flights import scrape_price as scrape_google, ScraperError
 from scrapers.ryanair import scrape_price as scrape_ryanair
@@ -41,51 +42,29 @@ from diagnostics import diagnostic_context, emit_exception, new_id
 logger = logging.getLogger("flight_bot.scheduler")
 
 
-def _next_weekend_dates(n_weekends: int) -> list[tuple[datetime, datetime]]:
-    """Genera le prossime n coppie (partenza sabato sera, ritorno domenica sera)."""
-    results = []
-    today = datetime.now()
-    days_until_saturday = (WEEKEND_DEPARTURE_WEEKDAY - today.weekday()) % 7
-    first_saturday = today + timedelta(days=days_until_saturday)
-
-    for i in range(n_weekends):
-        saturday = first_saturday + timedelta(weeks=i)
-        departure = saturday.replace(hour=WEEKEND_DEPARTURE_MIN_HOUR, minute=0, second=0, microsecond=0)
-        sunday = saturday + timedelta(days=1)
-        ret = sunday.replace(hour=WEEKEND_RETURN_MIN_HOUR, minute=0, second=0, microsecond=0)
-        results.append((departure, ret))
-    return results
-
-
 def discover_new_weekends():
+    """Allinea le ricerche automatiche alla configurazione su DB.
+
+    Crea le combinazioni mancanti (weekend a Pisa + weekend a Cagliari,
+    52 settimane), riusa quelle esistenti con stessi giorni di calendario
+    (storico e alert intatti) e disattiva le automatiche future non piu'
+    in configurazione, promosse escluse. Vedi auto_routes.sync_auto_searches.
+    """
     session = SessionLocal()
     try:
-        for departure, ret in _next_weekend_dates(WEEKENDS_HORIZON_TO_TRACK):
-            red_period = _find_red_period(departure)
-            for route in AUTO_ROUTES:
-                exists = session.query(MonitoredSearch).filter_by(
-                    origin=route["origin"],
-                    destination=route["destination"],
-                    departure_date=departure,
-                    return_date=ret,
-                    monitor_type=MonitorType.AUTO_WEEKEND,
-                ).first()
-                if exists:
-                    continue
-                new_search = MonitoredSearch(
-                    origin=route["origin"],
-                    destination=route["destination"],
-                    departure_date=departure,
-                    return_date=ret,
-                    monitor_type=MonitorType.AUTO_WEEKEND,
-                    telegram_topic_id=route["topic_id"],
-                    red_period_name=red_period.name if red_period else None,
-                )
-                session.add(new_search)
-                session.flush()  # assegna l'id senza fare un commit vero e proprio
-                new_search.flight_key = build_flight_key(new_search)
+        stats = sync_auto_searches(
+            session,
+            load_config(session),
+            WEEKENDS_HORIZON_TO_TRACK,
+            {(route["origin"], route["destination"]): route["topic_id"]
+             for route in AUTO_ROUTES},
+            red_period_finder=_find_red_period,
+        )
         session.commit()
-        logger.info("discover_new_weekends: sincronizzazione completata")
+        logger.info(
+            "discover_new_weekends: sincronizzazione completata "
+            "(create %d, riusate %d, disattivate %d)",
+            stats["created"], stats["reused"], stats["deactivated"])
     finally:
         session.close()
 
@@ -370,20 +349,19 @@ async def _scrape_search(session, search: MonitoredSearch):
     numeri): la lettura degli attributi della ricerca e il rilascio della connessione DB
     avvengono prima, sul thread dell'event loop.
     """
-    # I weekend automatici accettano qualsiasi orario di partenza e ritorno.
-    # L'orario effettivo del volo viene mostrato nel messaggio di allerta.
-    if search.monitor_type == MonitorType.AUTO_WEEKEND:
-        earliest_departure_hour = None
-        latest_departure_hour = None
-        earliest_return_hour = None
-        latest_return_hour = None
-        direct_only = True  # i weekend automatici considerano solo voli senza scali
-    else:
-        earliest_departure_hour = search.earliest_departure_hour
-        latest_departure_hour = search.latest_departure_hour
-        earliest_return_hour = search.earliest_return_hour
-        latest_return_hour = search.latest_return_hour
-        direct_only = False
+    # Fasce orarie salvate sulla ricerca: per le automatiche sono quelle
+    # della configurazione /automatiche (a precisione di minuto, copiate
+    # in fase di sincronizzazione), per le manuali da /cerca quelle orarie
+    # attorno al volo scelto. Le automatiche considerano solo voli diretti.
+    earliest_departure_hour = search.earliest_departure_hour
+    latest_departure_hour = search.latest_departure_hour
+    earliest_return_hour = search.earliest_return_hour
+    latest_return_hour = search.latest_return_hour
+    earliest_departure_minute = getattr(search, "earliest_departure_minute", None)
+    latest_departure_minute = getattr(search, "latest_departure_minute", None)
+    earliest_return_minute = getattr(search, "earliest_return_minute", None)
+    latest_return_minute = getattr(search, "latest_return_minute", None)
+    direct_only = search.monitor_type == MonitorType.AUTO_WEEKEND
 
     # Legge ORA i dati della ricerca (potrebbe servire una rilettura dal DB se l'oggetto e'
     # scaduto) e SUBITO DOPO rilascia la connessione: la chiamata che segue e' sincrona e
@@ -402,6 +380,10 @@ async def _scrape_search(session, search: MonitoredSearch):
         latest_departure_hour=latest_departure_hour,
         earliest_return_hour=earliest_return_hour,
         latest_return_hour=latest_return_hour,
+        earliest_departure_minute=earliest_departure_minute,
+        latest_departure_minute=latest_departure_minute,
+        earliest_return_minute=earliest_return_minute,
+        latest_return_minute=latest_return_minute,
         direct_only=direct_only,
     )
 
@@ -417,7 +399,10 @@ async def _store_result(session, bot: Bot, search: MonitoredSearch, result) -> N
         search_id=search.id,
         source=result.source,
         price_eur=result.price_eur,
-        days_before_departure=(search.departure_date - datetime.now()).days,
+        # Per giorno di calendario: le date di andata sono a mezzanotte,
+        # un volo di oggi e' a 0 giorni, non -1.
+        days_before_departure=(
+            search.departure_date.date() - datetime.now().date()).days,
         departure_time=result.departure_time,
         return_time=result.return_time,
     )
@@ -536,8 +521,11 @@ async def run_scraping_cycle():
         # (expire_on_commit=False: gli oggetti caricati restano utilizzabili.)
         _release_connection(session)
 
-        # Voli nel passato: da disattivare (pulizia periodica separata), non si controllano.
-        to_check = [s for s in active_searches if (s.departure_date - datetime.now()).days >= 0]
+        # Voli in giorni passati: da disattivare (pulizia periodica separata),
+        # non si controllano. Confronto per giorno di calendario: le date di
+        # andata sono a mezzanotte, quella di oggi va ancora controllata.
+        today = datetime.now().date()
+        to_check = [s for s in active_searches if s.departure_date.date() >= today]
         correlation_ids = {s.id: new_id() for s in to_check}
         searches_by_id = {s.id: s for s in to_check}      # ids letti ora, a oggetti ancora caricati
         _forget_stale_failures(set(searches_by_id))
@@ -578,10 +566,13 @@ def deactivate_expired_searches():
     """
     session = SessionLocal()
     try:
-        reference_date = datetime.now()
+        # Per giorno di calendario: le date di andata sono a mezzanotte,
+        # un volo di oggi non e' ancora scaduto.
+        today_start = datetime.now().replace(
+            hour=0, minute=0, second=0, microsecond=0)
         expired = session.query(MonitoredSearch).filter(
             MonitoredSearch.active == True,  # noqa: E712
-            MonitoredSearch.departure_date < reference_date,
+            MonitoredSearch.departure_date < today_start,
         ).all()
         for search in expired:
             search.active = False
