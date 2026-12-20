@@ -37,7 +37,7 @@ from scrapers.ryanair import scrape_price as scrape_ryanair
 from scrapers.serpapi import scrape_price as scrape_serpapi
 from alerts import maybe_send_alert
 from calibration import recalibrate, _find_red_period
-from diagnostics import diagnostic_context, emit_exception, new_id
+from diagnostics import diagnostic_context, emit, emit_exception, new_id
 
 logger = logging.getLogger("flight_bot.scheduler")
 
@@ -238,16 +238,42 @@ def _scrape_with_fallback(origin, destination, departure_date, return_date, **kw
     """Ryanair diretta prima (calendario mensile, poche richieste); se la
     tratta/data non e' venduta da Ryanair o la fonte fallisce, Google Flights.
     L'errore Ryanair non viene mascherato: viene loggato e solo allora si
-    prova la fonte generale."""
+    prova la fonte generale.
+
+    Caso speciale (decisione Alexander 2026-12-20, fix B): Ryanair risponde
+    validamente "nessuna tariffa nelle fasce" (None) e il fallback Google e'
+    bloccato dal consenso (consent_required, cooldown incluso). Non e' un
+    fallimento tecnico della ricerca: la fonte primaria ha risposto, la
+    secondaria e' nota come bloccata. Si registra l'evento diagnostico e si
+    ritorna None ("nessun volo"), cosi' il contatore dei fallimenti
+    consecutivi non cresce e l'alert amministrativo non scatta. Errori veri
+    (timeout, HTTP, parse, transport, anche di Google, o errore tecnico
+    Ryanair seguito da consenso Google) restano ScraperError e contano come
+    fallimenti tecnici.
+    """
+    ryanair_no_fare = False
     try:
         result = scrape_ryanair(origin, destination, departure_date, return_date, **kwargs)
+        ryanair_no_fare = result is None
     except ScraperError:
         logger.warning("Fonte Ryanair non disponibile per %s->%s, provo Google Flights",
                        origin, destination, exc_info=True)
         result = None
     if result is not None:
         return result
-    return scrape_google(origin, destination, departure_date, return_date, **kwargs)
+    try:
+        return scrape_google(origin, destination, departure_date, return_date, **kwargs)
+    except ScraperError as error:
+        if ryanair_no_fare and (error.consent_required
+                                or error.kind == "consent_required"):
+            emit("no_fare_source_blocked", stage="scrape")
+            logger.info(
+                "Nessuna tariffa Ryanair nelle fasce per %s->%s (partenza %s, "
+                "ritorno %s) e Google Flights bloccato da consenso: non e' "
+                "un fallimento tecnico, nessun prezzo aggiornato",
+                origin, destination, departure_date, return_date)
+            return None
+        raise
 
 
 def _is_psa_cag(origin: str, destination: str) -> bool:

@@ -120,3 +120,49 @@ def test_scheduler_ryanair_error_falls_back_with_log():
         result = scheduler._scrape_with_fallback(
             "PSA", "CAG", datetime(2027, 2, 6), None)
     assert result is google_result
+
+
+def test_no_fare_plus_google_consent_is_not_a_technical_failure():
+    """Fix B (2026-12-20): Ryanair valido senza tariffe nelle fasce e
+    Google bloccato da consenso -> None ("nessun volo"), nessun errore."""
+    import scheduler
+    with patch.object(scheduler, "scrape_ryanair", return_value=None), \
+            patch.object(scheduler, "scrape_google",
+                         side_effect=ScraperError(
+                             "consenso", consent_required=True)), \
+            patch.object(scheduler, "emit") as emit:
+        result = scheduler._scrape_with_fallback(
+            "PSA", "CAG", datetime(2027, 2, 6), datetime(2027, 2, 7))
+    assert result is None
+    emit.assert_called_once_with("no_fare_source_blocked", stage="scrape")
+
+
+@pytest.mark.parametrize("google_error", [
+    ScraperError("timeout", timed_out=True),
+    ScraperError("http", status_code=503),
+    ScraperError("parse", kind="parse"),
+    ScraperError("transport", kind="transport"),
+], ids=["timeout", "http", "parse", "transport"])
+def test_no_fare_plus_real_google_error_stays_a_failure(google_error):
+    import scheduler
+    with patch.object(scheduler, "scrape_ryanair", return_value=None), \
+            patch.object(scheduler, "scrape_google",
+                         side_effect=google_error):
+        with pytest.raises(ScraperError) as excinfo:
+            scheduler._scrape_with_fallback(
+                "PSA", "CAG", datetime(2027, 2, 6), None)
+    assert excinfo.value is google_error
+
+
+def test_ryanair_technical_error_plus_google_consent_stays_a_failure():
+    """Entrambe le fonti in errore tecnico: il consenso non maschera
+    il fallimento Ryanair."""
+    import scheduler
+    consent = ScraperError("consenso", consent_required=True)
+    with patch.object(scheduler, "scrape_ryanair",
+                      side_effect=ScraperError("boom", kind="transport")), \
+            patch.object(scheduler, "scrape_google", side_effect=consent):
+        with pytest.raises(ScraperError) as excinfo:
+            scheduler._scrape_with_fallback(
+                "PSA", "CAG", datetime(2027, 2, 6), None)
+    assert excinfo.value is consent
