@@ -268,6 +268,14 @@ class TestStatisticheCommand:
         text = self._run(["PSACAG0001"])
         assert "Statistiche storiche PSACAG0001" in text
 
+    def test_by_flight_key_with_more_than_four_digits(self, session):
+        # build_flight_key usa {id:04d}: sopra 9999 la chiave ha 5+ cifre
+        # (es. PSACAG10000) e deve restare accettata come argomento.
+        search = make_search(session, flight_key="PSACAG10000")
+        seed_history(session, search, [40.0, 45.0, 50.0, 42.0, 48.0])
+        text = self._run(["PSACAG10000"])
+        assert "Statistiche storiche PSACAG10000" in text
+
     def test_unknown_key(self, session):
         text = self._run(["PSACAG9999"])
         assert "Nessun volo trovato" in text

@@ -72,7 +72,7 @@ from diagnostics import diagnostic_context, emit_exception, new_id
 
 logger = logging.getLogger("flight_bot.bot")
 
-FLIGHT_KEY_PATTERN = re.compile(r"^[A-Z]{6}\d{4}$")  # es. PSACAG0491
+FLIGHT_KEY_PATTERN = re.compile(r"^[A-Z]{6}\d{4,}$")  # es. PSACAG0491; id >9999: PSACAG10000
 
 
 def search_options(origin, destination, departure_date, return_date=None,
