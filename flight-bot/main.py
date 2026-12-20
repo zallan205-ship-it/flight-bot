@@ -34,6 +34,14 @@ async def _initialize_telegram_with_retry(application, sleep=None):
         sleep = asyncio.sleep
     """application.initialize() con retry limitato sugli errori transitori.
 
+    Include la chiamata esplicita a post_init (registrazione del menu
+    comandi "/"): la sequenza manuale initialize/start/start_polling
+    NON lo chiama — python-telegram-bot lo invoca solo da
+    run_polling/run_webhook — e senza, il menu Telegram resta quello
+    vecchio (bug segnalato da Alexander il 2026-12-19: suggeriti solo
+    i vecchi comandi). initialize() e' idempotente in PTB, quindi un
+    retry dopo un post_init fallito per rete non reinizializza nulla.
+
     Rilancia l'ultimo errore se i tentativi si esauriscono, e subito
     (senza retry) per gli errori non transitori. Nei log va solo il tipo
     di errore, mai il messaggio: alcuni messaggi Telegram possono
@@ -43,6 +51,8 @@ async def _initialize_telegram_with_retry(application, sleep=None):
     for attempt in range(1, TELEGRAM_INIT_MAX_ATTEMPTS + 1):
         try:
             await application.initialize()
+            if application.post_init is not None:
+                await application.post_init(application)
         except Exception as exc:
             if not _is_transient_startup_error(exc):
                 logger.error(

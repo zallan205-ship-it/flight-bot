@@ -30,6 +30,12 @@ Comandi Telegram per la gestione dei monitoraggi.
       /soglie reset  (ripristina i default 5/5/20/50)
       Solo nel gruppo configurato (TELEGRAM_CHAT_ID).
 
+  /statistiche
+      Analisi storica dai prezzi rilevati: per rotta e fonte,
+      rilevazioni, minimo, media e mesi di partenza piu'
+      economici/cari. /statistiche CHIAVE limita a una ricerca,
+      /statistiche ORIGINE DESTINAZIONE a una rotta.
+
   Pulsante "⭐ Promuovi" negli alert automatici: promuove la ricerca a
   monitoraggio completo, come /monitora CHIAVE.
 """
@@ -54,6 +60,7 @@ from alert_thresholds import (
     reset_thresholds, save_threshold,
 )
 from db import SessionLocal
+from history import MIN_HISTORY_SAMPLES, route_statistics
 from models import MonitoredSearch, MonitorType, build_flight_key
 from calibration import _find_red_period
 from scrape_runner import ScrapeRunnerClosed, run_scrape
@@ -65,7 +72,7 @@ from diagnostics import diagnostic_context, emit_exception, new_id
 
 logger = logging.getLogger("flight_bot.bot")
 
-FLIGHT_KEY_PATTERN = re.compile(r"^[A-Z]{6}\d{4}$")  # es. PSACAG0491
+FLIGHT_KEY_PATTERN = re.compile(r"^[A-Z]{6}\d{4,}$")  # es. PSACAG0491; id >9999: PSACAG10000
 
 
 def search_options(origin, destination, departure_date, return_date=None,
@@ -696,27 +703,143 @@ async def soglie(update: Update, context: ContextTypes.DEFAULT_TYPE):
         session.close()
 
 
+STATISTICHE_USAGE = (
+    "Uso:\n"
+    "/statistiche — tutte le rotte con rilevazioni\n"
+    "/statistiche CHIAVE — una ricerca (es. /statistiche PSACAG0491)\n"
+    "/statistiche ORIGINE DESTINAZIONE — una rotta (es. /statistiche PSA CAG)"
+)
+
+_SOURCE_LABELS = {
+    "google_flights": "Google Flights",
+    "ryanair": "Ryanair",
+    "serpapi": "SerpApi",
+}
+
+
+def _format_route_stats(stats) -> str:
+    source = _SOURCE_LABELS.get(stats.source, stats.source)
+    lines = [
+        f"{stats.origin} → {stats.destination} · {source}: "
+        f"{stats.sample_count} rilevazioni, minimo {stats.min_price:.0f}€, "
+        f"media {stats.avg_price:.0f}€"
+    ]
+    if not stats.sufficient:
+        lines.append(
+            f"  Storico ancora insufficiente per un giudizio "
+            f"(servono almeno {MIN_HISTORY_SAMPLES} rilevazioni).")
+        return "\n".join(lines)
+    cheap = stats.cheapest_month
+    pricey = stats.priciest_month
+    lines.append(
+        f"  Mese di partenza più economico: {cheap.label} "
+        f"(media {cheap.avg_price:.0f}€, minimo {cheap.min_price:.0f}€, "
+        f"{cheap.sample_count} rilevazioni)")
+    if (pricey.year, pricey.month) != (cheap.year, cheap.month):
+        lines.append(
+            f"  Mese di partenza più caro: {pricey.label} "
+            f"(media {pricey.avg_price:.0f}€, minimo {pricey.min_price:.0f}€, "
+            f"{pricey.sample_count} rilevazioni)")
+    return "\n".join(lines)
+
+
+async def statistiche(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Analisi storica dai prezzi rilevati (Fase 4), sola lettura."""
+    args = [arg.strip().upper() for arg in (context.args or [])]
+    session = SessionLocal()
+    try:
+        if not args:
+            stats = route_statistics(session)
+            title = "📊 Statistiche storiche per rotta e fonte"
+        elif len(args) == 1 and FLIGHT_KEY_PATTERN.match(args[0]):
+            search = session.query(MonitoredSearch).filter_by(
+                flight_key=args[0]).first()
+            if search is None:
+                await update.message.reply_text(
+                    f"Nessun volo trovato con chiave {args[0]}.")
+                return
+            stats = route_statistics(session, search_id=search.id)
+            title = f"📊 Statistiche storiche {args[0]}"
+        elif len(args) == 2 and all(len(arg) == 3 and arg.isalpha()
+                                    for arg in args):
+            stats = route_statistics(session, origin=args[0],
+                                     destination=args[1])
+            title = f"📊 Statistiche storiche {args[0]} → {args[1]}"
+        else:
+            await update.message.reply_text(STATISTICHE_USAGE)
+            return
+    except Exception:
+        session.rollback()
+        logger.exception("Comando /statistiche fallito")
+        await update.message.reply_text(
+            "Non sono riuscito a leggere le statistiche. Riprova più tardi.")
+        return
+    finally:
+        session.close()
+
+    if not stats:
+        await update.message.reply_text(
+            "Nessuna rilevazione storica disponibile per questa richiesta: "
+            "lo storico si costruisce con i controlli del bot.")
+        return
+
+    # Tetto righe: con molte rotte/fonti il messaggio deve restare
+    # leggibile (e sotto il limite Telegram); il resto si chiede
+    # filtrando per rotta o chiave.
+    shown = stats[:10]
+    text = title + "\n\n" + "\n\n".join(
+        _format_route_stats(item) for item in shown)
+    if len(stats) > len(shown):
+        text += (f"\n\n…e altre {len(stats) - len(shown)} combinazioni "
+                 f"rotta/fonte: filtra con /statistiche ORIGINE DESTINAZIONE.")
+    await update.message.reply_text(text)
+
+
+# Tutti i comandi del bot, unica fonte per handler e menu Telegram:
+# digitando "/" devono comparire TUTTI i suggerimenti, vecchi e nuovi
+# (richiesta Alexander 2026-12-19). Aggiungere un comando qui e nel
+# dizionario degli handler sotto; un test verifica che le due liste
+# coincidano e che la registrazione le copra tutte.
+BOT_COMMANDS = (
+    ("monitora", "Nuovo monitoraggio manuale, o /monitora CHIAVE per promuoverne uno"),
+    ("cerca", "Cerca voli senza scali con prezzo attuale e scegline uno da monitorare"),
+    ("elenco", "Elenca i monitoraggi manuali/promossi attivi"),
+    ("automatiche", "Mostra/modifica giorni e fasce delle tratte automatiche"),
+    ("soglie", "Mostra/modifica soglie alert e prezzo obiettivo"),
+    ("statistiche", "Statistiche storiche: minimo, media, mesi più economici/cari"),
+)
+
+_COMMAND_HANDLERS = {
+    "monitora": monitora,
+    "cerca": cerca,
+    "elenco": elenco,
+    "automatiche": automatiche,
+    "soglie": soglie,
+    "statistiche": statistiche,
+}
+
+
+async def register_bot_commands(application: Application):
+    """Registra TUTTI i comandi nel menu "/" di Telegram.
+
+    Va chiamata esplicitamente all'avvio: la sequenza manuale in
+    main.py (initialize/start/start_polling) NON chiama post_init,
+    che python-telegram-bot invoca solo da run_polling/run_webhook.
+    Senza questa chiamata il menu resta quello vecchio registrato
+    in passato (bug segnalato da Alexander: solo i vecchi comandi).
+    """
+    await application.bot.set_my_commands(list(BOT_COMMANDS))
+
+
 def build_application() -> Application:
     application = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
-    application.add_handler(CommandHandler("monitora", monitora))
-    application.add_handler(CommandHandler("elenco", elenco))
-    application.add_handler(CommandHandler("cerca", cerca))
-    application.add_handler(CommandHandler("automatiche", automatiche))
-    application.add_handler(CommandHandler("soglie", soglie))
+    for name, _description in BOT_COMMANDS:
+        application.add_handler(CommandHandler(name, _COMMAND_HANDLERS[name]))
     application.add_handler(CallbackQueryHandler(gestisci_selezione, pattern=r"^sel\|"))
     application.add_handler(CallbackQueryHandler(gestisci_promozione, pattern=r"^promote\|"))
 
-    # Registra i comandi per il menu "/" di Telegram (autocomplete con
-    # descrizione). post_init viene chiamato una volta all'avvio, prima che
-    # il bot inizi a ricevere aggiornamenti.
-    async def _register_commands(app: Application):
-        await app.bot.set_my_commands([
-            ("monitora", "Nuovo monitoraggio manuale, o /monitora CHIAVE per promuoverne uno"),
-            ("cerca", "Cerca voli senza scali con prezzo attuale e scegline uno da monitorare"),
-            ("elenco", "Elenca i monitoraggi manuali/promossi attivi"),
-            ("automatiche", "Mostra/modifica giorni e fasce delle tratte automatiche"),
-            ("soglie", "Mostra/modifica soglie alert e prezzo obiettivo"),
-        ])
-
-    application.post_init = _register_commands
+    # post_init resta agganciato per run_polling/run_webhook, ma la
+    # sequenza manuale di main.py lo chiama esplicitamente (vedi
+    # register_bot_commands e main._initialize_telegram_with_retry).
+    application.post_init = register_bot_commands
     return application

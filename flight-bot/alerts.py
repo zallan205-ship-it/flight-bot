@@ -19,6 +19,7 @@ from models import (
 )
 from calibration import get_optimal_window
 from baseline import get_baseline, PriceTier
+from history import Convenience, search_history
 
 # Tolleranza per i confronti di soglia inclusivi: un calo esatto del 20%
 # (es. 50.25 -> 40.20) in virgola mobile può risultare -19.999999999999996.
@@ -398,12 +399,48 @@ def _build_alert_message(session: Session, search: MonitoredSearch, snapshot: Pr
             f"indicativo tra fonti diverse."
         )
 
+    history_note = _history_note(session, search, snapshot)
+    if history_note is not None:
+        lines.append(history_note)
+
     lines.append(_baseline_note(session, search, snapshot))
 
     if search.red_period_name:
         lines.append(_best_moment_note(session, search, snapshot))
 
     return "\n".join(lines)
+
+
+def _history_note(session: Session, search: MonitoredSearch,
+                  snapshot: PriceSnapshot) -> str | None:
+    """
+    Riga storica della singola ricerca, stessa fonte (Fase 4): minimo
+    storico, distanza del prezzo attuale e fascia di convenienza
+    (entro +10% conveniente, +10-25% normale, oltre caro).
+
+    Solo quando affidabile (>= 5 rilevazioni precedenti della stessa
+    fonte): con storico insufficiente la riga non compare, per non
+    aggiungere rumore a ogni alert (la baseline di rotta sotto gia'
+    dichiara l'insufficienza quando serve).
+    """
+    history = search_history(session, search, snapshot)
+    if history.convenience is Convenience.INSUFFICIENT:
+        return None
+
+    verdicts = {
+        Convenience.CONVENIENT: "<b>conveniente</b>",
+        Convenience.NORMAL: "normale",
+        Convenience.EXPENSIVE: "<b>caro</b>",
+    }
+    note = (
+        f"📈 Storico questa ricerca ({_source_label(snapshot.source)}, "
+        f"{history.sample_count} rilevazioni): minimo "
+        f"{history.min_price:.0f}€, attuale {history.distance_pct:+.0f}% "
+        f"→ {verdicts[history.convenience]}"
+    )
+    if history.is_new_low:
+        note += " (nuovo minimo per questa ricerca)"
+    return note
 
 
 def _baseline_note(session: Session, search: MonitoredSearch, snapshot: PriceSnapshot) -> str:

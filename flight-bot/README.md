@@ -28,6 +28,16 @@ nel gruppo configurato; configurazione persistente su DB. Gli alert
 delle ricerche automatiche non promosse hanno il pulsante "⭐ Promuovi",
 che le trasforma in monitoraggio completo come `/monitora CHIAVE`.
 
+Analisi storica (Fase 4): ogni alert con almeno 5 rilevazioni precedenti
+della stessa ricerca e stessa fonte mostra minimo storico, distanza del
+prezzo attuale e fascia di convenienza (entro +10% dal minimo
+conveniente, +10-25% normale, oltre caro). `/statistiche` riassume per
+rotta e fonte rilevazioni, minimo, media e mesi di partenza più
+economici/cari (per prezzo medio del mese); `/statistiche CHIAVE` limita
+a una ricerca, `/statistiche PSA CAG` a una rotta. Sotto 5 rilevazioni
+lo storico è dichiarato insufficiente. All'avvio il bot registra nel
+menu "/" di Telegram tutti i comandi disponibili.
+
 Fonti prezzi (decisione 2026-12-18): weekend automatici PSA-CAG Ryanair
 con fallback Google Flights (`fast-flights`); `/cerca` Ryanair con
 fallback SerpApi; monitoraggi manuali su altre tratte SerpApi (piano
@@ -44,6 +54,7 @@ su eDreams quando arriva un alert.
 config.py        # rotte, topic Telegram, periodi rossi di default
 auto_routes.py    # tratte automatiche configurabili (default, generazione, sync)
 alert_thresholds.py # soglie alert configurabili (default, validazione, DB)
+history.py       # analisi storica prezzi (minimo, convenienza, statistiche)
 models.py         # schema DB (SQLAlchemy)
 db.py              # connessione/sessione DB
 scrapers/

@@ -142,7 +142,7 @@ class TestStartupSequence:
 
         order = []
         application = MagicMock()
-        for method in ("initialize", "start", "stop", "shutdown"):
+        for method in ("initialize", "post_init", "start", "stop", "shutdown"):
             setattr(application, method, AsyncMock())
         application.updater.start_polling = AsyncMock(side_effect=lambda: order.append("polling"))
         application.updater.stop = AsyncMock()

@@ -27,6 +27,7 @@ import main  # noqa: E402
 def _application(initialize_side_effect=None):
     application = MagicMock()
     application.initialize = AsyncMock(side_effect=initialize_side_effect)
+    application.post_init = AsyncMock()
     application.start = AsyncMock()
     application.stop = AsyncMock()
     application.shutdown = AsyncMock()

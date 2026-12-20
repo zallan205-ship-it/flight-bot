@@ -529,6 +529,7 @@ def _run_main(order, failing_step=None):
 
     application = MagicMock()
     application.initialize = AsyncMock()
+    application.post_init = AsyncMock()
     application.start = AsyncMock()
     application.updater.start_polling = AsyncMock()
     application.updater.stop = AsyncMock(side_effect=step("updater.stop", failing_step == "updater.stop"))
