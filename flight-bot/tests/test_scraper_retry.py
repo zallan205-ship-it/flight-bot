@@ -126,6 +126,10 @@ def _consent_structure_error():
     return _error("Pagina di consenso Google senza nessun <form>")
 
 
+def _consent_required_error():
+    return ScraperError("Google richiede il consenso", consent_required=True)
+
+
 def _price(value):
     return ScrapedPrice(
         price_eur=value, origin="PSA", destination="CAG",
@@ -903,6 +907,53 @@ class TestAggregatedAdminAlert:
         _run_cycle([], {})
 
         assert scheduler._admin_alert_sent is False
+
+
+# ------------------------------------------- 5b. nessuna tariffa + consenso ----
+
+class TestNoFarePlusConsent:
+    """Fix B (Alexander 2026-12-20): in _run_cycle Ryanair e' mockato a
+    None (nessuna tariffa nelle fasce, risposta valida). Se Google e'
+    bloccato da consenso non e' un fallimento tecnico: contatore fermo,
+    nessun alert amministrativo, fasce invariate."""
+
+    def test_repeated_no_fare_consent_never_alerts(self):
+        bot = _bot()
+        searches = [_search(i) for i in range(1, 4)]
+
+        for _ in range(4):
+            _run_cycle(searches,
+                       {s.id: [_consent_required_error()] for s in searches},
+                       bot=bot)
+
+        assert scheduler._consecutive_failures == {}
+        bot.send_message.assert_not_awaited()
+
+    def test_no_fare_consent_resets_previous_failure_streak(self):
+        """Ryanair ha risposto validamente ("nessun volo"): come ogni
+        risposta valida azzera la serie, il recupero resta possibile."""
+        scheduler._consecutive_failures[1] = 2
+        bot = _bot()
+
+        _run_cycle([_search(1)], {1: [_consent_required_error()]}, bot=bot)
+
+        assert scheduler._consecutive_failures == {}
+        bot.send_message.assert_not_awaited()
+
+    @pytest.mark.parametrize("error_factory,attempts", [
+        (_timeout, 3), (lambda: _http(503), 3), (lambda: _http(403), 1),
+        (_parser_error, 1),
+    ], ids=["timeout", "http503", "http403", "parse"])
+    def test_real_errors_still_count_and_alert(self, error_factory, attempts):
+        bot = _bot()
+        searches = [_search(1)]
+
+        for _ in range(3):
+            _failing_cycle(searches, bot, error_factory=error_factory,
+                           attempts=attempts)
+
+        assert scheduler._consecutive_failures == {1: 3}
+        bot.send_message.assert_awaited_once()
 
 
 # ------------------------------------------------------------- 6. sessione DB ----

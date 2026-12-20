@@ -21,7 +21,7 @@ _FALLBACK = "flight_bot diagnostic logging failed\n"
 _VALUES = {
     "event": {"http_transport_error", "http_status_error", "http_response", "response_read_error",
               "response_read", "response_anomaly", "consent_detected", "consent_anomaly",
-              "consent_submitted", "consent_redirect", "consent_required", "consent_cooldown", "ryanair_month_fetched", "serpapi_request",
+              "consent_submitted", "consent_redirect", "consent_required", "consent_cooldown", "no_fare_source_blocked", "ryanair_month_fetched", "serpapi_request",
               "serpapi_cache_hit", "serpapi_quota_exceeded", "parse_anomaly", "parse_started",
               "parse_completed", "unexpected_scraper_exception", "unexpected_manual_search_exception",
               "unexpected_scheduler_exception", "capture_requested", "capture_saved",
