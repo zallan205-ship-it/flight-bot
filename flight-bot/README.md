@@ -38,6 +38,18 @@ a una ricerca, `/statistiche PSA CAG` a una rotta. Sotto 5 rilevazioni
 lo storico è dichiarato insufficiente. All'avvio il bot registra nel
 menu "/" di Telegram tutti i comandi disponibili.
 
+Gestione monitoraggi manuali/promossi: `/elenco` mostra per ciascuno i
+pulsanti Modifica/Elimina. `/elimina CHIAVE` (con conferma) disattiva un
+manuale conservando lo storico per le statistiche; un promosso torna
+automatico sulla stessa riga. `/modifica CHIAVE GG-MM-AAAA
+[GG-MM-AAAA|senza-ritorno] [andata FASCIA] [ritorno FASCIA]` cambia date
+e/o fasce orarie con la stessa chiave: il cambio date azzera la baseline
+degli alert (i prezzi delle vecchie date restano per le statistiche ma
+non generano confronti), il cambio sola fascia mantiene la continuità.
+Ricreare con `/monitora` la stessa configurazione di un monitoraggio
+eliminato riattiva la stessa riga (storico e limite giornaliero SerpApi
+conservati). Solo nel gruppo configurato.
+
 Fonti prezzi (decisione 2026-12-18): weekend automatici PSA-CAG Ryanair
 con fallback Google Flights (`fast-flights`); `/cerca` Ryanair con
 fallback SerpApi; monitoraggi manuali su altre tratte SerpApi (piano

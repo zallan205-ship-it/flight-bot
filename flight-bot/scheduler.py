@@ -377,7 +377,8 @@ def _search_fingerprint(search: MonitoredSearch) -> tuple:
     Se /automatiche cambia fasce (o disattiva) la ricerca mentre lo
     scraper e' in volo, il risultato appartiene alla vecchia fascia e
     va scartato: _store_result confronta questa impronta con lo stato
-    committato prima di salvare/alertare.
+    committato prima di salvare/alertare. Lo stesso vale per
+    /elimina e /modifica (date, fasce, baseline) sui manuali/promossi.
     """
     fields = (
         "active", "origin", "destination", "departure_date", "return_date",
@@ -385,6 +386,7 @@ def _search_fingerprint(search: MonitoredSearch) -> tuple:
         "earliest_return_hour", "latest_return_hour",
         "earliest_departure_minute", "latest_departure_minute",
         "earliest_return_minute", "latest_return_minute",
+        "alert_baseline_reset_at",
     )
     return tuple(getattr(search, field, None) for field in fields)
 

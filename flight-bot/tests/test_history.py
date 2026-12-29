@@ -309,8 +309,9 @@ class TestCommandMenu:
                     handled.update(handler.commands)
         menu = {name for name, _ in bot_module.BOT_COMMANDS}
         assert handled == menu
-        assert menu == {"monitora", "cerca", "elenco", "automatiche",
-                        "soglie", "statistiche"}
+        assert menu == {"monitora", "cerca", "elenco", "elimina",
+                        "modifica", "automatiche", "soglie",
+                        "statistiche"}
 
     def test_descriptions_in_italian_and_present(self):
         for name, description in bot_module.BOT_COMMANDS:

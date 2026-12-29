@@ -67,6 +67,13 @@ class MonitoredSearch(Base):
     earliest_return_minute = Column(Integer, nullable=True)
     latest_return_minute = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+    # Nuova baseline alert dopo un cambio date da /modifica (decisione
+    # Alexander 2026-12-29): gli snapshot precedenti a questo istante
+    # restano per le statistiche complessive, ma non sono piu' base di
+    # confronto per gli alert (date diverse, prezzi non confrontabili).
+    # NULL = nessuna baseline azzerata. Colonna additive idempotente
+    # in db.init_db.
+    alert_baseline_reset_at = Column(DateTime, nullable=True)
 
     price_snapshots = relationship("PriceSnapshot", back_populates="search")
 

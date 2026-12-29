@@ -10,7 +10,7 @@ SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 # Colonne aggiunte dopo la prima creazione delle tabelle, in modo
 # idempotente (migrazione additive approvata da Alexander: eccezione
 # SerpApi 2026-12-18, alert_type 2026-12-18, fasce a minuto delle
-# tratte automatiche 2026-12-19). Nessuna tabella o colonna esistente
+# tratte automatiche 2026-12-19, baseline alert 2026-12-29). Nessuna tabella o colonna esistente
 # viene alterata o rimossa; rollback = drop delle colonne/tabella nuove.
 # Compatibile PostgreSQL e SQLite.
 _ADDITIVE_COLUMNS = [
@@ -19,6 +19,7 @@ _ADDITIVE_COLUMNS = [
     ("monitored_search", "latest_departure_minute", "INTEGER"),
     ("monitored_search", "earliest_return_minute", "INTEGER"),
     ("monitored_search", "latest_return_minute", "INTEGER"),
+    ("monitored_search", "alert_baseline_reset_at", "TIMESTAMP"),
 ]
 
 

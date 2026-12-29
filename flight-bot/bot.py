@@ -12,7 +12,20 @@ Comandi Telegram per la gestione dei monitoraggi.
       suoi alert si spostano nel topic dei monitoraggi manuali.
 
   /elenco
-      Elenca i monitoraggi manuali attivi, con la loro chiave.
+      Elenca i monitoraggi manuali attivi, con la loro chiave e i
+      pulsanti Modifica/Elimina per ciascuno.
+
+  /elimina CHIAVE
+      Elimina un monitoraggio manuale (con conferma): disattivazione,
+      storico conservato per le statistiche. Un promosso torna
+      automatico. Solo nel gruppo configurato.
+
+  /modifica CHIAVE [GG-MM-AAAA [GG-MM-AAAA|senza-ritorno]]
+                    [andata FASCIA] [ritorno FASCIA]
+      Modifica date e/o fasce orarie di un monitoraggio manuale o
+      promosso, stessa chiave e storico conservato. Cambio date =
+      nuova baseline alert. Fasce come /automatiche (14:00-, -07:30,
+      05:00-07:30, tutto). Solo nel gruppo configurato.
 
   /automatiche
       Mostra giorni e fasce orarie delle tratte automatiche (weekend a
@@ -143,10 +156,27 @@ async def monitora(update: Update, context: ContextTypes.DEFAULT_TYPE):
             departure_date=departure, return_date=return_date,
             monitor_type=MonitorType.MANUAL,
         ).first()
-        if existing:
+        if existing and existing.active:
             await update.message.reply_text(
                 f"Questo volo è già sotto monitoraggio manuale (chiave {existing.flight_key})."
             )
+            return
+        if existing:
+            # Stessa configurazione di un monitoraggio eliminato/scaduto:
+            # si riattiva la stessa riga (vincolo di unicita' su
+            # rotta+date+tipo), conservando chiave, storico e gate
+            # giornaliero SerpApi: elimina+ricrea non aggira i limiti.
+            existing.active = True
+            existing.full_monitoring = True
+            existing.telegram_topic_id = TOPIC_MANUAL
+            existing.red_period_name = red_period.name if red_period else None
+            session.commit()
+            msg = (f"Monitoraggio riattivato ({existing.flight_key}): "
+                   f"{origin} → {destination}, andata {departure:%d/%m/%Y}")
+            if return_date:
+                msg += f", ritorno {return_date:%d/%m/%Y}"
+            msg += "\nStorico precedente conservato."
+            await update.message.reply_text(msg)
             return
 
         new_search = MonitoredSearch(
@@ -289,12 +319,22 @@ async def elenco(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     lines = ["Monitoraggi completi attivi (chiave · rotta · date):"]
+    bottoni = []
     for s in all_searches:
         line = f"- {s.flight_key} · {s.origin} → {s.destination}, andata {s.departure_date:%d/%m/%Y}"
         if s.return_date:
             line += f", ritorno {s.return_date:%d/%m/%Y}"
+        if s.monitor_type == MonitorType.AUTO_WEEKEND:
+            line += " (promosso)"
         lines.append(line)
-    await update.message.reply_text("\n".join(lines))
+        bottoni.append([
+            InlineKeyboardButton(f"✏️ Modifica {s.flight_key}",
+                                 callback_data=f"mod|{s.id}"),
+            InlineKeyboardButton(f"🗑 Elimina {s.flight_key}",
+                                 callback_data=f"del|{s.id}"),
+        ])
+    await update.message.reply_text(
+        "\n".join(lines), reply_markup=InlineKeyboardMarkup(bottoni))
 
 
 async def cerca(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -424,10 +464,31 @@ async def gestisci_selezione(update: Update, context: ContextTypes.DEFAULT_TYPE)
             departure_date=departure, return_date=return_date,
             monitor_type=MonitorType.MANUAL,
         ).first()
-        if existing:
+        if existing and existing.active:
             await query.edit_message_text(
                 f"Questo volo era già monitorato (chiave {existing.flight_key})."
             )
+            return
+        if existing:
+            # Come /monitora: riattiva la stessa riga eliminata/scaduta,
+            # con le fasce del volo appena scelto.
+            existing.active = True
+            existing.full_monitoring = True
+            existing.telegram_topic_id = TOPIC_MANUAL
+            existing.red_period_name = red_period.name if red_period else None
+            existing.earliest_departure_hour = earliest_departure_hour
+            existing.latest_departure_hour = latest_departure_hour
+            existing.earliest_return_hour = earliest_return_hour
+            existing.latest_return_hour = latest_return_hour
+            existing.earliest_departure_minute = None
+            existing.latest_departure_minute = None
+            existing.earliest_return_minute = None
+            existing.latest_return_minute = None
+            session.commit()
+            await query.edit_message_text(
+                f"Monitoraggio riattivato ({existing.flight_key}): "
+                f"{origin} → {destination}, andata {departure:%d/%m/%Y} "
+                f"circa {dep_time}. Storico precedente conservato.")
             return
 
         new_search = MonitoredSearch(
@@ -465,6 +526,384 @@ async def gestisci_selezione(update: Update, context: ContextTypes.DEFAULT_TYPE)
     msg += "."
 
     await query.edit_message_text(msg)
+
+
+ELIMINA_USAGE = "Uso: /elimina CHIAVE (es. /elimina PSACAG0491, la chiave è in /elenco)"
+
+MODIFICA_USAGE = (
+    "Uso:\n"
+    "/modifica CHIAVE GG-MM-AAAA [GG-MM-AAAA ritorno]\n"
+    "/modifica CHIAVE GG-MM-AAAA senza-ritorno\n"
+    "/modifica CHIAVE andata 06:00-12:00 ritorno 17:00-\n"
+    "/modifica CHIAVE andata tutto (nessun limite orario)\n"
+    "Date e fasce si possono combinare. Esempio:\n"
+    "/modifica PSACAG0491 20-02-2027 22-02-2027 andata 06:00-12:00\n"
+    "Cambiando le date parte una nuova baseline per gli alert: lo "
+    "storico precedente resta per le statistiche, ma i prezzi delle "
+    "vecchie date non generano confronti."
+)
+
+
+def _is_manageable(search: MonitoredSearch) -> bool:
+    """Manuale o promosso: i soli monitoraggi modificabili/eliminabili.
+
+    Gli automatici non promossi si gestiscono con /automatiche.
+    """
+    return (search.monitor_type == MonitorType.MANUAL
+            or search.full_monitoring)
+
+
+def _describe_search(search: MonitoredSearch) -> str:
+    text = (f"{search.flight_key} · {search.origin} → {search.destination}, "
+            f"andata {search.departure_date:%d/%m/%Y}")
+    if search.return_date:
+        text += f", ritorno {search.return_date:%d/%m/%Y}"
+    if search.monitor_type == MonitorType.AUTO_WEEKEND:
+        text += " (promosso da automatico)"
+    return text
+
+
+def _delete_search(session, search: MonitoredSearch) -> str:
+    """Elimina un monitoraggio (senza commit): soft delete.
+
+    Ritorna "deleted" (manuale disattivato, storico conservato),
+    "demoted" (promosso tornato automatico: promozione rimossa, topic
+    di rotta ripristinato, stessa riga e storico), "inactive" (già
+    eliminato/scaduto) o "auto" (automatico non promosso: si gestisce
+    con /automatiche).
+    """
+    if not search.active:
+        return "inactive"
+    if search.monitor_type == MonitorType.AUTO_WEEKEND:
+        if not search.full_monitoring:
+            return "auto"
+        search.full_monitoring = False
+        for route in AUTO_ROUTES:
+            if (route["origin"], route["destination"]) == \
+                    (search.origin, search.destination):
+                search.telegram_topic_id = route["topic_id"]
+                break
+        session.flush()
+        return "demoted"
+    search.active = False
+    session.flush()
+    return "deleted"
+
+
+def _parse_modifica_args(tokens: list[str]) -> dict:
+    """Argomenti di /modifica dopo la chiave.
+
+    Date GG-MM-AAAA in ordine (andata, ritorno), "senza-ritorno" per
+    togliere il ritorno, "andata FASCIA" / "ritorno FASCIA" con le
+    fasce di /automatiche (14:00-, -07:30, 05:00-07:30, tutto).
+    Solleva ValueError con messaggio in italiano.
+    """
+    dates: list[datetime] = []
+    windows: dict[str, tuple] = {}
+    clear_return = False
+    index = 0
+    while index < len(tokens):
+        token = tokens[index].strip().lower()
+        if token in ("senza-ritorno", "senza_ritorno", "solo-andata"):
+            if clear_return:
+                raise ValueError("Hai indicato due volte senza-ritorno.")
+            clear_return = True
+            index += 1
+            continue
+        if token in ("andata", "ritorno"):
+            if token in windows:
+                raise ValueError(f"Hai indicato due fasce per {token}: indicane una sola.")
+            if index + 1 >= len(tokens):
+                raise ValueError(f"Manca la fascia oraria dopo '{token}'.")
+            windows[token] = parse_window(tokens[index + 1])
+            index += 2
+            continue
+        try:
+            parsed = datetime.strptime(token, "%d-%m-%Y")
+        except ValueError:
+            raise ValueError(
+                f"Argomento non valido: '{tokens[index]}'. Date in "
+                f"formato GG-MM-AAAA, fasce come 'andata 06:00-12:00'.")
+        if len(dates) >= 2:
+            raise ValueError("Hai indicato più di due date: andata e ritorno.")
+        dates.append(parsed)
+        index += 1
+    if clear_return and len(dates) >= 2:
+        raise ValueError(
+            "Non puoi indicare sia la data di ritorno sia senza-ritorno.")
+    if len(dates) == 2 and dates[1] < dates[0]:
+        raise ValueError("La data di ritorno è prima dell'andata.")
+    if not dates and not clear_return and not windows:
+        raise ValueError("Nessuna modifica indicata.")
+    return {"dates": dates, "windows": windows, "clear_return": clear_return}
+
+
+def _apply_window(search: MonitoredSearch, leg: str, window: tuple) -> None:
+    """Fascia a minuto + colonne orarie allineate, come le automatiche."""
+    earliest, latest = window
+    leg = {"andata": "departure", "ritorno": "return"}[leg]
+    setattr(search, f"earliest_{leg}_minute", earliest)
+    setattr(search, f"latest_{leg}_minute", latest)
+    setattr(search, f"earliest_{leg}_hour",
+            earliest // 60 if earliest is not None else None)
+    setattr(search, f"latest_{leg}_hour",
+            latest // 60 if latest is not None else None)
+
+
+def _modify_search(session, search: MonitoredSearch, changes: dict,
+                   now: datetime | None = None) -> dict:
+    """Applica le modifiche (senza commit). Ritorna un riepilogo.
+
+    Solleva ValueError (messaggio in italiano) per duplicati e date
+    incoerenti, senza applicare nulla. Cambio date = nuova baseline
+    alert (alert_baseline_reset_at); cambio sola fascia = continuità
+    di confronto, come per le automatiche. Il gate giornaliero
+    SerpApi è legato alla riga (search_id) e non viene toccato.
+    """
+    now = now or datetime.utcnow()
+    dates = changes["dates"]
+    new_departure = dates[0] if dates else search.departure_date
+    if changes["clear_return"]:
+        new_return = None
+    elif len(dates) >= 2:
+        new_return = dates[1]
+    else:
+        new_return = search.return_date
+    if new_return is not None and new_return < new_departure:
+        raise ValueError(
+            "La data di ritorno attuale è prima della nuova andata: "
+            "indica anche la nuova data di ritorno o senza-ritorno.")
+    dates_changed = (new_departure, new_return) != \
+        (search.departure_date, search.return_date)
+    if dates_changed:
+        duplicate = session.query(MonitoredSearch).filter(
+            MonitoredSearch.id != search.id,
+            MonitoredSearch.origin == search.origin,
+            MonitoredSearch.destination == search.destination,
+            MonitoredSearch.departure_date == new_departure,
+            MonitoredSearch.return_date == new_return,
+            MonitoredSearch.monitor_type == search.monitor_type,
+        ).first()
+        if duplicate is not None:
+            state = "attivo" if duplicate.active else "non attivo"
+            raise ValueError(
+                f"Esiste già un monitoraggio {state} identico "
+                f"({duplicate.flight_key}): modifica non applicata, "
+                f"niente duplicati.")
+    search.departure_date = new_departure
+    search.return_date = new_return
+    for leg, window in changes["windows"].items():
+        _apply_window(search, leg, window)
+    if dates_changed:
+        red_period = _find_red_period(new_departure)
+        search.red_period_name = red_period.name if red_period else None
+        search.alert_baseline_reset_at = now
+    session.flush()
+    return {"dates_changed": dates_changed,
+            "windows_changed": bool(changes["windows"])}
+
+
+def _confirmation_keyboard(search_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Sì, elimina",
+                             callback_data=f"delok|{search_id}"),
+        InlineKeyboardButton("↩️ Annulla",
+                             callback_data=f"delno|{search_id}"),
+    ]])
+
+
+def _delete_confirmation_text(search: MonitoredSearch) -> str:
+    if search.monitor_type == MonitorType.AUTO_WEEKEND:
+        effect = ("È un promosso: tornerà monitoraggio automatico "
+                  "(niente più rincari, alert nel topic di rotta). "
+                  "Storico conservato.")
+    else:
+        effect = ("Il monitoraggio verrà disattivato: niente più "
+                  "controlli né alert. Storico conservato per le "
+                  "statistiche; ricreandolo con /monitora si riattiva "
+                  "la stessa chiave.")
+    return f"Eliminare {_describe_search(search)}?\n{effect}"
+
+
+async def elimina(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Chiede conferma per eliminare un monitoraggio manuale/promosso."""
+    chat = update.effective_chat
+    if chat is None or chat.id != TELEGRAM_CHAT_ID:
+        await update.message.reply_text(
+            "Questo comando è disponibile solo nel gruppo configurato del bot.")
+        return
+    args = context.args or []
+    if len(args) != 1 or not FLIGHT_KEY_PATTERN.match(args[0].upper()):
+        await update.message.reply_text(ELIMINA_USAGE)
+        return
+    flight_key = args[0].upper()
+    session = SessionLocal()
+    try:
+        search = session.query(MonitoredSearch).filter_by(
+            flight_key=flight_key).first()
+        if search is None:
+            await update.message.reply_text(
+                f"Nessun volo trovato con chiave {flight_key}.")
+            return
+        if not search.active:
+            await update.message.reply_text(
+                f"{flight_key} non è più attivo (già eliminato o scaduto).")
+            return
+        if not _is_manageable(search):
+            await update.message.reply_text(
+                f"{flight_key} è un monitoraggio automatico: si gestisce "
+                f"con /automatiche, non si elimina singolarmente.")
+            return
+        text = _delete_confirmation_text(search)
+        keyboard = _confirmation_keyboard(search.id)
+    finally:
+        session.close()
+    await update.message.reply_text(text, reply_markup=keyboard)
+
+
+async def modifica(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Modifica date/fasce di un monitoraggio manuale o promosso."""
+    chat = update.effective_chat
+    if chat is None or chat.id != TELEGRAM_CHAT_ID:
+        await update.message.reply_text(
+            "Questo comando è disponibile solo nel gruppo configurato del bot.")
+        return
+    args = context.args or []
+    if len(args) < 2 or not FLIGHT_KEY_PATTERN.match(args[0].upper()):
+        await update.message.reply_text(MODIFICA_USAGE)
+        return
+    flight_key = args[0].upper()
+    try:
+        changes = _parse_modifica_args(args[1:])
+    except ValueError as error:
+        await update.message.reply_text(f"⚠️ {error}\n\n{MODIFICA_USAGE}")
+        return
+    session = SessionLocal()
+    try:
+        search = session.query(MonitoredSearch).filter_by(
+            flight_key=flight_key).first()
+        if search is None:
+            await update.message.reply_text(
+                f"Nessun volo trovato con chiave {flight_key}.")
+            return
+        if not search.active:
+            await update.message.reply_text(
+                f"{flight_key} non è più attivo (eliminato o scaduto): "
+                f"non può essere modificato.")
+            return
+        if not _is_manageable(search):
+            await update.message.reply_text(
+                f"{flight_key} è un monitoraggio automatico: giorni e "
+                f"fasce si cambiano con /automatiche.")
+            return
+        try:
+            summary = _modify_search(session, search, changes)
+        except ValueError as error:
+            session.rollback()
+            await update.message.reply_text(f"⚠️ {error}")
+            return
+        session.commit()
+        text = f"✅ Modificato: {_describe_search(search)}"
+        if summary["dates_changed"]:
+            text += ("\nNuova baseline per gli alert dalle nuove date; "
+                     "storico precedente conservato per le statistiche.")
+    except Exception:
+        session.rollback()
+        logger.exception("Comando /modifica fallito")
+        await update.message.reply_text(
+            "Non sono riuscito a modificare il monitoraggio. Riprova più tardi.")
+        return
+    finally:
+        session.close()
+    await update.message.reply_text(text)
+
+
+async def gestisci_pulsanti_elenco(update: Update,
+                                   context: ContextTypes.DEFAULT_TYPE):
+    """Callback pulsanti Modifica/Elimina di /elenco e conferma elimina.
+
+    Solo gruppo configurato; ogni callback riverifica esistenza e
+    stato: un vecchio pulsante su un monitoraggio già eliminato,
+    de-promosso o modificato non deve agire alla cieca.
+    """
+    query = update.callback_query
+    chat = update.effective_chat
+    if chat is None or chat.id != TELEGRAM_CHAT_ID:
+        await query.answer(
+            "Disponibile solo nel gruppo configurato del bot.",
+            show_alert=True)
+        return
+    try:
+        action, raw_id = query.data.split("|", 1)
+        search_id = int(raw_id)
+    except (ValueError, AttributeError):
+        await query.answer("Errore nel leggere il pulsante.", show_alert=True)
+        return
+
+    if action == "delno":
+        await query.answer("Eliminazione annullata.")
+        try:
+            await query.edit_message_text("↩️ Eliminazione annullata.")
+        except Exception:
+            logger.warning("Edit annullamento elimina fallito", exc_info=True)
+        return
+
+    session = SessionLocal()
+    try:
+        search = session.query(MonitoredSearch).filter_by(id=search_id).first()
+        if search is None:
+            await query.answer("Monitoraggio non trovato.", show_alert=True)
+            return
+        flight_key = search.flight_key or f"#{search.id}"
+        if not search.active:
+            await query.answer(
+                f"{flight_key} non è più attivo (eliminato o scaduto).",
+                show_alert=True)
+            return
+        if not _is_manageable(search):
+            await query.answer(
+                f"{flight_key} è tornato automatico: si gestisce con "
+                f"/automatiche.", show_alert=True)
+            return
+
+        if action == "mod":
+            await query.answer()
+            if query.message is not None:
+                await query.message.reply_text(
+                    f"✏️ {_describe_search(search)}\n\n{MODIFICA_USAGE}")
+            return
+        if action == "del":
+            await query.answer()
+            if query.message is not None:
+                await query.message.reply_text(
+                    _delete_confirmation_text(search),
+                    reply_markup=_confirmation_keyboard(search.id))
+            return
+        if action == "delok":
+            outcome = _delete_search(session, search)
+            if outcome in ("deleted", "demoted"):
+                session.commit()
+            described = _describe_search(search)
+    finally:
+        session.close()
+
+    if action != "delok":
+        await query.answer("Pulsante non riconosciuto.", show_alert=True)
+        return
+    if outcome == "demoted":
+        text = (f"🗑 {described}: promozione rimossa, tornato "
+                f"monitoraggio automatico. Storico conservato.")
+    elif outcome == "deleted":
+        text = (f"🗑 {described}: monitoraggio eliminato. "
+                f"Storico conservato per le statistiche.")
+    else:
+        text = f"{flight_key} non è più attivo: niente da eliminare."
+    await query.answer(text)
+    try:
+        await query.edit_message_text(text)
+    except Exception:
+        logger.warning("Edit conferma elimina fallito", exc_info=True)
+
 
 
 AUTOMATICHE_USAGE = (
@@ -804,6 +1243,8 @@ BOT_COMMANDS = (
     ("monitora", "Nuovo monitoraggio manuale, o /monitora CHIAVE per promuoverne uno"),
     ("cerca", "Cerca voli senza scali con prezzo attuale e scegline uno da monitorare"),
     ("elenco", "Elenca i monitoraggi manuali/promossi attivi"),
+    ("elimina", "Elimina un monitoraggio manuale o promosso: /elimina CHIAVE"),
+    ("modifica", "Modifica date/fasce di un monitoraggio: /modifica CHIAVE ..."),
     ("automatiche", "Mostra/modifica giorni e fasce delle tratte automatiche"),
     ("soglie", "Mostra/modifica soglie alert e prezzo obiettivo"),
     ("statistiche", "Statistiche storiche: minimo, media, mesi più economici/cari"),
@@ -813,6 +1254,8 @@ _COMMAND_HANDLERS = {
     "monitora": monitora,
     "cerca": cerca,
     "elenco": elenco,
+    "elimina": elimina,
+    "modifica": modifica,
     "automatiche": automatiche,
     "soglie": soglie,
     "statistiche": statistiche,
@@ -837,6 +1280,8 @@ def build_application() -> Application:
         application.add_handler(CommandHandler(name, _COMMAND_HANDLERS[name]))
     application.add_handler(CallbackQueryHandler(gestisci_selezione, pattern=r"^sel\|"))
     application.add_handler(CallbackQueryHandler(gestisci_promozione, pattern=r"^promote\|"))
+    application.add_handler(CallbackQueryHandler(
+        gestisci_pulsanti_elenco, pattern=r"^(mod|del|delok|delno)\|"))
 
     # post_init resta agganciato per run_polling/run_webhook, ma la
     # sequenza manuale di main.py lo chiama esplicitamente (vedi
