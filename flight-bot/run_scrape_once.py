@@ -48,6 +48,28 @@ def scrape_filters(search):
     }
 
 
+def _lock_search_if_unchanged(session, search, fingerprint):
+    """Blocca la riga e riverifica l'impronta prima del commit.
+
+    Senza lock resta una finestra tra rilettura e commit in cui una
+    /modifica o /elimina concorrente puo' committare e lo snapshot
+    vecchio finisce sulla configurazione nuova (review CodeRabbit
+    PR #21). SELECT ... FOR UPDATE (PostgreSQL in produzione; su
+    SQLite e' un no-op) tiene la riga fino al commit/rollback della
+    transazione. Ritorna la ricerca bloccata, o None se cambiata
+    (transazione da annullare a cura del chiamante).
+    """
+    from scheduler import _search_fingerprint
+    locked = (session.query(MonitoredSearch)
+              .filter_by(id=search.id)
+              .populate_existing()
+              .with_for_update()
+              .first())
+    if locked is None or _search_fingerprint(locked) != fingerprint:
+        return None
+    return locked
+
+
 async def main():
     # Come main.py: crea/migra lo schema (es. colonna alert_sent.alert_type)
     # prima di scrivere snapshot/alert, anche se il servizio non e' mai partito
@@ -88,8 +110,9 @@ async def main():
                 continue
 
             print(f"  Trovato: {result.price_eur}€ alle {result.departure_time}")
-            session.expire(search)
-            if _search_fingerprint(search) != fingerprint:
+            search = _lock_search_if_unchanged(session, search, fingerprint)
+            if search is None:
+                session.rollback()
                 print("  Risultato scartato: monitoraggio modificato o "
                       "eliminato durante lo scraping.")
                 continue

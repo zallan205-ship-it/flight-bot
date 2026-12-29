@@ -56,7 +56,8 @@ import logging
 import re
 from datetime import datetime
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (Update, ForceReply, InlineKeyboardButton,
+                      InlineKeyboardMarkup)
 from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
                           ContextTypes, MessageHandler, filters)
 
@@ -1031,8 +1032,9 @@ async def gestisci_pulsanti_elenco(update: Update,
             return
 
         if action == "mod":
-            state = _wizard_start(context, "modifica",
-                                  search_id=search.id)
+            state = _wizard_start(
+                context, "modifica", search_id=search.id,
+                lifecycle_revision=lifecycle_revision_of(search))
             state["step"] = "modmenu"
             await query.answer()
             if query.message is not None:
@@ -1287,6 +1289,20 @@ async def _wizard_edit(query, text, keyboard=None):
             await query.message.reply_text(text, reply_markup=keyboard)
 
 
+async def _wizard_prompt_text(query, state, text, placeholder):
+    """Prompt di testo libero con ForceReply selettivo.
+
+    La risposta deve essere una reply a QUESTO messaggio: il gestore
+    rifiuta testi liberi o risposte a prompt vecchi, e con la
+    privacy mode attiva nei gruppi Telegram consegna al bot le
+    risposte ai suoi messaggi (review CodeRabbit PR #21).
+    """
+    sent = await query.message.reply_text(
+        text, reply_markup=ForceReply(
+            selective=True, input_field_placeholder=placeholder))
+    state["prompt_message_id"] = getattr(sent, "message_id", None)
+
+
 async def _wizard_apply_modifica(query, context, state, changes):
     """Applica una modifica guidata e chiude la sessione."""
     session = SessionLocal()
@@ -1297,6 +1313,18 @@ async def _wizard_apply_modifica(query, context, state, changes):
             _wizard_clear(context)
             await query.answer(
                 "Monitoraggio non più modificabile.", show_alert=True)
+            return
+        if state.get("lifecycle_revision") is not None and \
+                state["lifecycle_revision"] != lifecycle_revision_of(search):
+            # Guidata aperta prima di elimina+riattiva (o altra
+            # modifica): la revisione e' avanzata, questa sessione
+            # vecchia non deve applicare nulla sulla configurazione
+            # nuova (review CodeRabbit PR #21).
+            _wizard_clear(context)
+            await query.answer(
+                "Monitoraggio cambiato dopo l'apertura della guidata: "
+                "niente applicato, riparti con /modifica.",
+                show_alert=True)
             return
         try:
             summary = _modify_search(session, search, changes)
@@ -1378,9 +1406,10 @@ async def gestisci_guidata(update: Update,
         if action == "altro" and state["step"] == parts[2]:
             state["step"] = f"{parts[2]}_text"
             await query.answer()
-            await _wizard_edit(
-                query,
-                "Scrivi il codice IATA dell'aeroporto (3 lettere, es. FCO):")
+            await _wizard_prompt_text(
+                query, state,
+                "Rispondi a questo messaggio con il codice IATA "
+                "dell'aeroporto (3 lettere, es. FCO):", "FCO")
             return
         if action == "nav" and state["step"] == parts[2]:
             year, month = (int(x) for x in parts[3].split("-"))
@@ -1479,6 +1508,8 @@ async def gestisci_guidata(update: Update,
                              if search is not None else None)
                 manageable = (search is not None and search.active
                               and _is_manageable(search))
+                revision = (lifecycle_revision_of(search)
+                            if search is not None else None)
             finally:
                 session.close()
             if not manageable:
@@ -1486,6 +1517,7 @@ async def gestisci_guidata(update: Update,
                     "Monitoraggio non più modificabile.", show_alert=True)
                 return
             state["search_id"] = search_id
+            state["lifecycle_revision"] = revision
             state["step"] = "modmenu"
             await query.answer()
             await _wizard_edit(
@@ -1516,9 +1548,10 @@ async def gestisci_guidata(update: Update,
             if choice == "nota":
                 state["step"] = "nota_text"
                 await query.answer()
-                await _wizard_edit(
-                    query,
-                    f"Scrivi la nota (massimo {NOTE_MAX_LENGTH} caratteri):")
+                await _wizard_prompt_text(
+                    query, state,
+                    f"Rispondi a questo messaggio con la nota "
+                    f"(massimo {NOTE_MAX_LENGTH} caratteri):", "Nota")
                 return
             if choice == "nota_rimuovi":
                 await _wizard_apply_modifica(query, context, state, {
@@ -1591,7 +1624,9 @@ async def gestisci_testo_guidato(update: Update,
     """Testo libero durante una guidata (codice IATA, nota).
 
     Fuori da una sessione guidata in attesa di testo, ignora tutto:
-    gli altri handler e i messaggi normali non sono toccati.
+    gli altri handler e i messaggi normali non sono toccati. Accetta
+    solo risposte (reply) al prompt corrente della sessione: testi
+    liberi e risposte a prompt vecchi sono ignorati.
     """
     state = _wizard_state(context)
     if state is None or update.message is None:
@@ -1600,20 +1635,32 @@ async def gestisci_testo_guidato(update: Update,
     if chat is None or chat.id != TELEGRAM_CHAT_ID:
         return
     step = state.get("step")
+    if step in ("origin_text", "dest_text", "nota_text"):
+        reply_to = getattr(update.message, "reply_to_message", None)
+        if reply_to is None or getattr(reply_to, "message_id", None) \
+                != state.get("prompt_message_id"):
+            return
     text = (update.message.text or "").strip()
     today = _date.today()
 
     if step in ("origin_text", "dest_text"):
         code = text.upper()
         if len(code) != 3 or not code.isalpha():
-            await update.message.reply_text(
+            sent = await update.message.reply_text(
                 "Codice IATA non valido: servono 3 lettere, es. FCO. "
-                "Riprova o annulla con /cerca.")
+                "Rispondi a questo messaggio per riprovare.",
+                reply_markup=ForceReply(
+                    selective=True, input_field_placeholder="FCO"))
+            state["prompt_message_id"] = getattr(sent, "message_id", None)
             return
         field = "origin" if step == "origin_text" else "dest"
         if field == "dest" and code == state.get("origin"):
-            await update.message.reply_text(
-                "Origine e destinazione coincidono: scrivi un altro codice.")
+            sent = await update.message.reply_text(
+                "Origine e destinazione coincidono: rispondi a questo "
+                "messaggio con un altro codice.",
+                reply_markup=ForceReply(
+                    selective=True, input_field_placeholder="FCO"))
+            state["prompt_message_id"] = getattr(sent, "message_id", None)
             return
         state[field] = code
         if field == "origin":
@@ -1634,7 +1681,11 @@ async def gestisci_testo_guidato(update: Update,
         try:
             note = _validate_note(text)
         except ValueError as error:
-            await update.message.reply_text(f"⚠️ {error} Riprova.")
+            sent = await update.message.reply_text(
+                f"⚠️ {error} Rispondi a questo messaggio per riprovare.",
+                reply_markup=ForceReply(
+                    selective=True, input_field_placeholder="Nota"))
+            state["prompt_message_id"] = getattr(sent, "message_id", None)
             return
         session = SessionLocal()
         try:
@@ -1645,6 +1696,14 @@ async def gestisci_testo_guidato(update: Update,
                 _wizard_clear(context)
                 await update.message.reply_text(
                     "Monitoraggio non più modificabile.")
+                return
+            if state.get("lifecycle_revision") is not None and \
+                    state["lifecycle_revision"] != \
+                    lifecycle_revision_of(search):
+                _wizard_clear(context)
+                await update.message.reply_text(
+                    "Monitoraggio cambiato dopo l'apertura della "
+                    "guidata: niente applicato, riparti con /modifica.")
                 return
             _modify_search(session, search, {
                 "dates": [], "windows": {}, "clear_return": False,

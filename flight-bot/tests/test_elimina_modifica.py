@@ -532,7 +532,10 @@ def test_cerca_wizard_text_iata_and_oneway(bot_session, monkeypatch):
     update, _ctx, _q = make_callback(wiz(context, "wiz|altro|origin"))
     asyncio.run(bot.gestisci_guidata(update, context))
     text_update = SimpleNamespace(
-        message=SimpleNamespace(text="fco", reply_text=AsyncMock()),
+        message=SimpleNamespace(
+            text="fco", reply_text=AsyncMock(),
+            reply_to_message=SimpleNamespace(
+                message_id=context.user_data["wizard"]["prompt_message_id"])),
         effective_chat=SimpleNamespace(id=1))
     asyncio.run(bot.gestisci_testo_guidato(text_update, context))
     assert context.user_data["wizard"]["origin"] == "FCO"
@@ -600,7 +603,10 @@ def test_modifica_wizard_dates_and_note(bot_session):
         update, _ctx, query = make_callback(wiz(context, data))
         asyncio.run(bot.gestisci_guidata(update, context))
     text_update = SimpleNamespace(
-        message=SimpleNamespace(text="anniversario", reply_text=AsyncMock()),
+        message=SimpleNamespace(
+            text="anniversario", reply_text=AsyncMock(),
+            reply_to_message=SimpleNamespace(
+                message_id=context.user_data["wizard"]["prompt_message_id"])),
         effective_chat=SimpleNamespace(id=1))
     asyncio.run(bot.gestisci_testo_guidato(text_update, context))
     assert search.note == "anniversario"
@@ -957,3 +963,57 @@ def test_alert_reread_after_concurrent_modify_other_session(session):
     assert search.alert_baseline_reset_at is None  # copia stale
     assert run_alert(session, search, candidate
                      ).send_message.await_count == 0
+
+
+def test_wizard_stale_revision_after_delete_reactivate_rejected(bot_session):
+    """Terzo giro CodeRabbit: guidata aperta prima di elimina+riattiva
+    non applica la fascia sulla configurazione nuova."""
+    search = make_search(bot_session)
+    context = wizard_context()
+    update, _ = make_update([])
+    asyncio.run(bot.modifica(update, context))
+    update, _ctx, _q = make_callback(wiz(context, f"wiz|modsel|{search.id}"))
+    asyncio.run(bot.gestisci_guidata(update, context))
+    assert context.user_data["wizard"]["lifecycle_revision"] == \
+        lifecycle_revision_of(search)
+    # Elimina + riattiva nel frattempo: revisione avanzata due volte.
+    bot._delete_search(bot_session, search)
+    bot_session.commit()
+    search.active = True
+    from models import bump_lifecycle_revision
+    bump_lifecycle_revision(search)
+    bot_session.commit()
+    for data in (f"wiz|modmenu|fascia_andata|{search.id}",
+                 "wiz|fascia|fascia_andata|mattina"):
+        update, _ctx, query = make_callback(wiz(context, data))
+        asyncio.run(bot.gestisci_guidata(update, context))
+    assert search.earliest_departure_minute is None  # niente applicato
+    assert "wizard" not in context.user_data
+    assert "cambiato dopo" in query.answer.await_args.args[0]
+
+
+def test_wizard_text_requires_reply_to_current_prompt(bot_session):
+    """Terzo giro CodeRabbit: testo libero o risposta a prompt vecchio
+    ignorati; solo la reply al prompt corrente vale."""
+    context = wizard_context()
+    update, _ = make_update([])
+    asyncio.run(bot.cerca(update, context))
+    update, _ctx, _q = make_callback(wiz(context, "wiz|altro|origin"))
+    asyncio.run(bot.gestisci_guidata(update, context))
+    assert context.user_data["wizard"]["step"] == "origin_text"
+    for reply_to in (None, SimpleNamespace(message_id="prompt-vecchio")):
+        text_update = SimpleNamespace(
+            message=SimpleNamespace(text="FCO", reply_text=AsyncMock(),
+                                    reply_to_message=reply_to),
+            effective_chat=SimpleNamespace(id=1))
+        asyncio.run(bot.gestisci_testo_guidato(text_update, context))
+        assert context.user_data["wizard"]["step"] == "origin_text"
+        assert "origin" not in context.user_data["wizard"]
+    text_update = SimpleNamespace(
+        message=SimpleNamespace(
+            text="FCO", reply_text=AsyncMock(),
+            reply_to_message=SimpleNamespace(
+                message_id=context.user_data["wizard"]["prompt_message_id"])),
+        effective_chat=SimpleNamespace(id=1))
+    asyncio.run(bot.gestisci_testo_guidato(text_update, context))
+    assert context.user_data["wizard"]["origin"] == "FCO"

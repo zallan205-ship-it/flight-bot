@@ -64,7 +64,13 @@ IATA scritto a mano, calendario inline con navigazione mesi (giorni
 passati non selezionabili, ritorno non prima dell'andata, sola andata),
 fasce orarie a pulsanti; la /cerca guidata mostra riepilogo e chiede
 conferma prima di cercare, mentre le modifiche guidate si salvano
-subito a ogni scelta. Le forme testuali restano invariate.
+subito a ogni scelta. Le forme testuali restano invariate. Quando una
+guidata chiede testo libero (codice IATA, nota) manda un prompt con
+risposta forzata (ForceReply selettivo) e accetta solo la risposta a
+quel messaggio: cosi' funziona anche con la privacy mode attiva nei
+gruppi (Telegram consegna al bot le risposte ai suoi messaggi) e un
+testo libero o una risposta a un prompt vecchio non viene scambiato
+per l'input corrente.
 
 Fonti prezzi (decisione 2026-12-18): weekend automatici PSA-CAG Ryanair
 con fallback Google Flights (`fast-flights`); `/cerca` Ryanair con
