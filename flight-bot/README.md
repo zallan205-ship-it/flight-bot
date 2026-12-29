@@ -66,7 +66,8 @@ fasce orarie a pulsanti; la /cerca guidata mostra riepilogo e chiede
 conferma prima di cercare, mentre le modifiche guidate si salvano
 subito a ogni scelta. Le forme testuali restano invariate. Quando una
 guidata chiede testo libero (codice IATA, nota) manda un prompt con
-risposta forzata (ForceReply selettivo) e accetta solo la risposta a
+risposta forzata (ForceReply selettivo, con menzione di chi ha
+premuto il pulsante) e accetta solo la risposta a
 quel messaggio: cosi' funziona anche con la privacy mode attiva nei
 gruppi (Telegram consegna al bot le risposte ai suoi messaggi) e un
 testo libero o una risposta a un prompt vecchio non viene scambiato

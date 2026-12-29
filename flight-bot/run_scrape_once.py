@@ -84,6 +84,14 @@ async def main():
         print(f"Testo {len(searches)} monitoraggi...\n")
 
         for search in searches:
+            # Il rollback di un risultato scartato scade tutti gli
+            # oggetti caricati: una ricerca disattivata nel frattempo
+            # si ricarica con active=False e va saltata prima dello
+            # scraping, altrimenti lo snapshot finisce nello storico
+            # di un monitoraggio eliminato (review CodeRabbit PR #21).
+            if not search.active:
+                print(f"  Monitoraggio disattivato, salto: {search.flight_key}")
+                continue
             days_before = (search.departure_date.date()
                            - datetime.now().date()).days
             print(f"- {search.flight_key}: {search.origin} -> {search.destination}, "

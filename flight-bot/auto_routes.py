@@ -399,6 +399,41 @@ def _apply_windows(search: MonitoredSearch, combination: Combination) -> None:
         if return_leg.latest_minute is not None else None)
 
 
+def restore_configured_windows(session, search: MonitoredSearch) -> bool:
+    """Ripristina le fasce automatiche configurate su una ricerca.
+
+    Alla de-promozione di un promosso con fascia esplicita (/modifica)
+    azzerare solo explicit_window_override lascerebbe in vigore la
+    fascia del promosso fino alla sync successiva (review CodeRabbit
+    PR #21): qui la combinazione configurata corrispondente a rotta e
+    giorni di andata/ritorno viene riapplicata subito. Ritorna False
+    se nessuna combinazione configurata corrisponde (date modificate
+    fuori configurazione: la sync la disattivera' come non desiderata).
+    """
+    if search.return_date is None:
+        return False
+    config = load_config(session)
+    for schema_key, schema in SCHEMAS.items():
+        if (schema.origin, schema.destination) != \
+                (search.origin, search.destination):
+            continue
+        return_leg = config[schema_key][schema.return_leg]
+        if return_leg.weekday != search.return_date.weekday():
+            continue
+        for leg_key in schema.outbound_legs:
+            outbound = config[schema_key][leg_key]
+            if outbound.weekday != search.departure_date.weekday():
+                continue
+            _apply_windows(search, Combination(
+                schema_key=schema_key, origin=schema.origin,
+                destination=schema.destination,
+                departure_date=search.departure_date,
+                return_date=search.return_date,
+                outbound=outbound, return_leg=return_leg))
+            return True
+    return False
+
+
 def sync_auto_searches(session, config, horizon_weeks: int, topic_by_route,
                        now: datetime | None = None,
                        red_period_finder=None) -> dict[str, int]:

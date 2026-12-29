@@ -57,7 +57,7 @@ import re
 from datetime import datetime
 
 from telegram import (Update, ForceReply, InlineKeyboardButton,
-                      InlineKeyboardMarkup)
+                      InlineKeyboardMarkup, MessageEntity)
 from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
                           ContextTypes, MessageHandler, filters)
 
@@ -67,8 +67,8 @@ from config import (
 )
 from auto_routes import (
     LEG_LABELS, SCHEMAS, LegConfig, config_sync_guard_async, format_config,
-    load_config,
-    parse_weekday, parse_window, reset_config, save_leg, sync_auto_searches,
+    load_config, parse_weekday, parse_window, reset_config,
+    restore_configured_windows, save_leg, sync_auto_searches,
 )
 from alert_thresholds import (
     KEY_ALIASES, LABELS, format_thresholds, load_thresholds, parse_value,
@@ -691,6 +691,10 @@ def _delete_search(session, search: MonitoredSearch) -> str:
             return "auto"
         search.full_monitoring = False
         search.explicit_window_override = False
+        # Fasce automatiche configurate subito, non alla prossima
+        # sync: la fascia esplicita del promosso non deve restare in
+        # vigore da automatico (review CodeRabbit PR #21).
+        restore_configured_windows(session, search)
         bump_lifecycle_revision(search)
         for route in AUTO_ROUTES:
             if (route["origin"], route["destination"]) == \
@@ -1297,8 +1301,21 @@ async def _wizard_prompt_text(query, state, text, placeholder):
     privacy mode attiva nei gruppi Telegram consegna al bot le
     risposte ai suoi messaggi (review CodeRabbit PR #21).
     """
+    # ForceReply selettivo raggiunge solo gli utenti menzionati o
+    # l'autore del messaggio a cui si risponde: il prompt risponde a
+    # un menu del bot, quindi senza menzione chi ha premuto il
+    # pulsante non riceverebbe l'interfaccia di risposta (review
+    # CodeRabbit PR #21).
+    user = getattr(query, "from_user", None)
+    entities = None
+    if user is not None:
+        mention = getattr(user, "first_name", None) or "Tu"
+        entities = [MessageEntity(
+            type=MessageEntity.TEXT_MENTION, offset=0,
+            length=len(mention), user=user)]
+        text = f"{mention}: {text}"
     sent = await query.message.reply_text(
-        text, reply_markup=ForceReply(
+        text, entities=entities, reply_markup=ForceReply(
             selective=True, input_field_placeholder=placeholder))
     state["prompt_message_id"] = getattr(sent, "message_id", None)
 

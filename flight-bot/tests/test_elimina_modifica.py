@@ -144,6 +144,57 @@ def test_delete_promoted_returns_to_auto(session):
     assert session.query(PriceSnapshot).count() == 1
 
 
+def test_demotion_restores_configured_auto_windows(session):
+    """Quarto giro CodeRabbit: alla de-promozione la fascia esplicita
+    del promosso non resta in vigore da automatico fino alla sync."""
+    # Sabato 06/02/2027 -> domenica 07/02/2027 PSA->CAG: weekend
+    # Cagliari andata2 (sabato tutto il giorno), ritorno domenica
+    # dalle 12:00 di default.
+    promoted = make_search(session, monitor_type=MonitorType.AUTO_WEEKEND,
+                           full_monitoring=True, topic=13)
+    changes = bot._parse_modifica_args(
+        ["andata", "06:00-12:00", "ritorno", "06:00-09:00"])
+    bot._modify_search(session, promoted, changes)
+    session.commit()
+    assert promoted.explicit_window_override is True
+    assert (promoted.earliest_departure_minute,
+            promoted.latest_departure_minute) == (360, 720)
+
+    assert bot._delete_search(session, promoted) == "demoted"
+    session.commit()
+    assert promoted.full_monitoring is False
+    assert promoted.explicit_window_override is False
+    assert promoted.earliest_departure_minute is None
+    assert promoted.latest_departure_minute is None
+    assert promoted.earliest_return_minute == 720
+    assert promoted.latest_return_minute is None
+    assert promoted.earliest_departure_hour is None
+    assert promoted.earliest_return_hour == 12
+
+
+def test_wizard_prompt_mentions_requesting_user():
+    """Quarto giro CodeRabbit: ForceReply selettivo raggiunge solo
+    gli utenti menzionati (il prompt risponde a un menu del bot)."""
+    user = SimpleNamespace(id=42, first_name="Alexander")
+    sent = SimpleNamespace(message_id=777)
+    query = SimpleNamespace(
+        from_user=user,
+        message=SimpleNamespace(reply_text=AsyncMock(return_value=sent)))
+    state = {}
+    asyncio.run(bot._wizard_prompt_text(
+        query, state, "Rispondi con la nota:", "Nota"))
+    kwargs = query.message.reply_text.await_args.kwargs
+    text = query.message.reply_text.await_args.args[0]
+    assert text.startswith("Alexander: ")
+    (entity,) = kwargs["entities"]
+    assert entity.type == "text_mention"
+    assert entity.offset == 0
+    assert entity.length == len("Alexander")
+    assert entity.user is user
+    assert kwargs["reply_markup"].selective is True
+    assert state["prompt_message_id"] == 777
+
+
 def test_delete_auto_not_promoted_refused(session):
     search = make_search(session, monitor_type=MonitorType.AUTO_WEEKEND)
     assert bot._delete_search(session, search) == "auto"

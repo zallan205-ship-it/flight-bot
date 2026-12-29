@@ -176,3 +176,55 @@ def test_main_discards_snapshot_when_modified_during_scrape(
     assert alerts_sent == []
     check.close()
     engine.dispose()
+
+
+def test_main_skips_search_deactivated_before_its_turn(
+        tmp_path, monkeypatch):
+    """Quarto giro CodeRabbit: il rollback di un risultato scartato
+    scade gli oggetti caricati; una ricerca disattivata nel frattempo
+    va saltata prima dello scraping, senza snapshot nello storico."""
+    import asyncio
+    from datetime import datetime
+    from models import (MonitoredSearch, PriceSnapshot,
+                        bump_lifecycle_revision, build_flight_key)
+    engine, factory, session, search = _scrape_db(tmp_path)
+    second = MonitoredSearch(
+        origin="CAG", destination="PSA",
+        departure_date=datetime(2027, 2, 13),
+        return_date=datetime(2027, 2, 14),
+        monitor_type=MonitorType.MANUAL, telegram_topic_id=13,
+        full_monitoring=True, active=True)
+    session.add(second)
+    session.flush()
+    second.flight_key = build_flight_key(second)
+    session.commit()
+    session.close()
+    scrape_calls = []
+
+    def fake_scrape(*_args, **_kwargs):
+        scrape_calls.append(True)
+        other = factory()
+        for row in other.query(MonitoredSearch).all():
+            row.active = False
+            bump_lifecycle_revision(row)
+        other.commit()
+        other.close()
+        return SimpleNamespace(price_eur=50.0, departure_time=None,
+                               return_time=None)
+
+    async def fake_alert(*_args, **_kwargs):
+        raise AssertionError("nessun alert atteso")
+
+    monkeypatch.setattr(run_scrape_once, "init_db", lambda: None)
+    monkeypatch.setattr(run_scrape_once, "SessionLocal", factory)
+    monkeypatch.setattr(run_scrape_once, "Bot", lambda token: object())
+    monkeypatch.setattr(run_scrape_once, "scrape_google", fake_scrape)
+    monkeypatch.setattr(run_scrape_once, "maybe_send_alert", fake_alert)
+    asyncio.run(run_scrape_once.main())
+    # Prima ricerca scartata (modificata in volo), seconda saltata
+    # senza nemmeno scrapare.
+    assert len(scrape_calls) == 1
+    check = factory()
+    assert check.query(PriceSnapshot).count() == 0
+    check.close()
+    engine.dispose()
