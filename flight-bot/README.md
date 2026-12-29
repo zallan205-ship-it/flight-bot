@@ -41,7 +41,9 @@ menu "/" di Telegram tutti i comandi disponibili.
 Gestione monitoraggi manuali/promossi: `/elenco` mostra per ciascuno i
 pulsanti Modifica/Elimina. `/elimina CHIAVE` (con conferma) disattiva un
 manuale conservando lo storico per le statistiche; un promosso torna
-automatico sulla stessa riga. `/modifica CHIAVE [GG-MM-AAAA
+automatico sulla stessa riga (se le sue date non sono nella
+configurazione automatica, viene disattivato subito come farebbe la
+sincronizzazione, storico conservato). `/modifica CHIAVE [GG-MM-AAAA
 [GG-MM-AAAA|senza-ritorno]] [andata FASCIA] [ritorno FASCIA]` cambia date
 e/o fasce orarie con la stessa chiave (la data è facoltativa: es.
 `/modifica CHIAVE andata 06:00-12:00` cambia solo la fascia,

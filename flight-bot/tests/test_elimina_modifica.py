@@ -172,6 +172,30 @@ def test_demotion_restores_configured_auto_windows(session):
     assert promoted.earliest_return_hour == 12
 
 
+def test_demotion_outside_auto_config_deactivates(session):
+    """Quinto giro CodeRabbit: promosso con date fuori configurazione
+    automatica de-promosso: disattivato subito (come farebbe la
+    sync), non attivo da automatico con la fascia del promosso."""
+    # Lunedi 08/02/2027 -> martedi 09/02/2027: nessuna combinazione
+    # automatica configurata corrisponde.
+    promoted = make_search(session, monitor_type=MonitorType.AUTO_WEEKEND,
+                           full_monitoring=True, topic=13,
+                           departure_day=8, return_day=9)
+    promoted.explicit_window_override = True
+    promoted.earliest_departure_minute = 360
+    promoted.latest_departure_minute = 720
+    add_snapshot(session, promoted, "ryanair", 80.0, BASE_TIME)
+    session.commit()
+
+    assert bot._delete_search(session, promoted) == "demoted_deactivated"
+    session.commit()
+    assert promoted.full_monitoring is False
+    assert promoted.explicit_window_override is False
+    assert promoted.active is False
+    # Storico conservato per le statistiche.
+    assert session.query(PriceSnapshot).count() == 1
+
+
 def test_wizard_prompt_mentions_requesting_user():
     """Quarto giro CodeRabbit: ForceReply selettivo raggiunge solo
     gli utenti menzionati (il prompt risponde a un menu del bot)."""
@@ -193,6 +217,20 @@ def test_wizard_prompt_mentions_requesting_user():
     assert entity.user is user
     assert kwargs["reply_markup"].selective is True
     assert state["prompt_message_id"] == 777
+
+
+def test_wizard_prompt_mention_length_utf16():
+    """Quinto giro CodeRabbit: Telegram misura le entity in unita'
+    UTF-16; un nome con emoji (fuori BMP) deve dare length 3, non 2."""
+    user = SimpleNamespace(id=42, first_name="A\U0001F600")
+    sent = SimpleNamespace(message_id=778)
+    query = SimpleNamespace(
+        from_user=user,
+        message=SimpleNamespace(reply_text=AsyncMock(return_value=sent)))
+    asyncio.run(bot._wizard_prompt_text(
+        query, {}, "Rispondi con la nota:", "Nota"))
+    (entity,) = query.message.reply_text.await_args.kwargs["entities"]
+    assert entity.length == 3
 
 
 def test_delete_auto_not_promoted_refused(session):

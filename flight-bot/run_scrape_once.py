@@ -84,11 +84,15 @@ async def main():
         print(f"Testo {len(searches)} monitoraggi...\n")
 
         for search in searches:
-            # Il rollback di un risultato scartato scade tutti gli
-            # oggetti caricati: una ricerca disattivata nel frattempo
-            # si ricarica con active=False e va saltata prima dello
-            # scraping, altrimenti lo snapshot finisce nello storico
-            # di un monitoraggio eliminato (review CodeRabbit PR #21).
+            # Rilettura da DB prima del controllo: senza refresh,
+            # una disattivazione committata da un'altra sessione
+            # durante lo scraping precedente non si vedrebbe (gli
+            # oggetti caricati restano in cache se non c'e' stato un
+            # rollback a scadere tutto) e lo snapshot finirebbe
+            # nello storico di un monitoraggio eliminato (review
+            # CodeRabbit PR #21). Il lock finale copre i cambi
+            # durante lo scraping di questa ricerca.
+            session.refresh(search)
             if not search.active:
                 print(f"  Monitoraggio disattivato, salto: {search.flight_key}")
                 continue

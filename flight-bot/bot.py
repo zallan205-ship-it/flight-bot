@@ -680,9 +680,11 @@ def _delete_search(session, search: MonitoredSearch) -> str:
 
     Ritorna "deleted" (manuale disattivato, storico conservato),
     "demoted" (promosso tornato automatico: promozione rimossa, topic
-    di rotta ripristinato, stessa riga e storico), "inactive" (già
-    eliminato/scaduto) o "auto" (automatico non promosso: si gestisce
-    con /automatiche).
+    di rotta ripristinato, stessa riga e storico),
+    "demoted_deactivated" (promosso fuori dalla configurazione
+    automatica: disattivato subito, come farebbe la sync, storico
+    conservato), "inactive" (già eliminato/scaduto) o "auto"
+    (automatico non promosso: si gestisce con /automatiche).
     """
     if not search.active:
         return "inactive"
@@ -694,7 +696,14 @@ def _delete_search(session, search: MonitoredSearch) -> str:
         # Fasce automatiche configurate subito, non alla prossima
         # sync: la fascia esplicita del promosso non deve restare in
         # vigore da automatico (review CodeRabbit PR #21).
-        restore_configured_windows(session, search)
+        restored = restore_configured_windows(session, search)
+        if not restored:
+            # Date fuori configurazione automatica (es. modificate da
+            # promosso): la sync disattiverebbe la riga come non
+            # desiderata; farlo subito evita che resti attiva da
+            # automatico con la fascia esplicita del promosso
+            # (review CodeRabbit PR #21). Storico conservato.
+            search.active = False
         bump_lifecycle_revision(search)
         for route in AUTO_ROUTES:
             if (route["origin"], route["destination"]) == \
@@ -702,7 +711,7 @@ def _delete_search(session, search: MonitoredSearch) -> str:
                 search.telegram_topic_id = route["topic_id"]
                 break
         session.flush()
-        return "demoted"
+        return "demoted" if restored else "demoted_deactivated"
     search.active = False
     bump_lifecycle_revision(search)
     session.flush()
@@ -1062,7 +1071,7 @@ async def gestisci_pulsanti_elenco(update: Update,
                     show_alert=True)
                 return
             outcome = _delete_search(session, search)
-            if outcome in ("deleted", "demoted"):
+            if outcome in ("deleted", "demoted", "demoted_deactivated"):
                 session.commit()
             described = _describe_search(search)
     finally:
@@ -1074,6 +1083,10 @@ async def gestisci_pulsanti_elenco(update: Update,
     if outcome == "demoted":
         text = (f"🗑 {described}: promozione rimossa, tornato "
                 f"monitoraggio automatico. Storico conservato.")
+    elif outcome == "demoted_deactivated":
+        text = (f"🗑 {described}: promozione rimossa, ma le date non "
+                f"sono nella configurazione automatica: monitoraggio "
+                f"disattivato. Storico conservato per le statistiche.")
     elif outcome == "deleted":
         text = (f"🗑 {described}: monitoraggio eliminato. "
                 f"Storico conservato per le statistiche.")
@@ -1082,7 +1095,8 @@ async def gestisci_pulsanti_elenco(update: Update,
     # Ack breve: la descrizione completa (con nota) puo' superare il
     # limite Telegram per answerCallbackQuery (200 caratteri) e
     # bloccare l'edit di conferma dopo l'eliminazione gia' committata.
-    await query.answer("Fatto 🗑" if outcome in ("deleted", "demoted")
+    await query.answer("Fatto 🗑" if outcome in (
+        "deleted", "demoted", "demoted_deactivated")
                        else "Niente da eliminare.")
     try:
         await query.edit_message_text(text)
@@ -1310,9 +1324,13 @@ async def _wizard_prompt_text(query, state, text, placeholder):
     entities = None
     if user is not None:
         mention = getattr(user, "first_name", None) or "Tu"
+        # Telegram misura offset/length delle entity in unita' di
+        # codice UTF-16: un nome con caratteri fuori BMP (emoji)
+        # con len() Python darebbe un confine entity invalido
+        # (review CodeRabbit PR #21).
         entities = [MessageEntity(
             type=MessageEntity.TEXT_MENTION, offset=0,
-            length=len(mention), user=user)]
+            length=len(mention.encode("utf-16-le")) // 2, user=user)]
         text = f"{mention}: {text}"
     sent = await query.message.reply_text(
         text, entities=entities, reply_markup=ForceReply(

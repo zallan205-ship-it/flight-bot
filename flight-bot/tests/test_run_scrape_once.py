@@ -228,3 +228,54 @@ def test_main_skips_search_deactivated_before_its_turn(
     assert check.query(PriceSnapshot).count() == 0
     check.close()
     engine.dispose()
+
+
+def test_main_refreshes_search_deactivated_without_rollback(
+        tmp_path, monkeypatch):
+    """Quinto giro CodeRabbit: disattivazione da altra sessione senza
+    rollback intermedio: il refresh prima del controllo active deve
+    far saltare la seconda ricerca senza scrapparla."""
+    import asyncio
+    from datetime import datetime
+    from models import (
+        MonitoredSearch, PriceSnapshot, bump_lifecycle_revision,
+        build_flight_key)
+    engine, factory, session, search = _scrape_db(tmp_path)
+    second = MonitoredSearch(
+        origin="CAG", destination="PSA",
+        departure_date=datetime(2027, 2, 13),
+        return_date=datetime(2027, 2, 14),
+        monitor_type=MonitorType.MANUAL, telegram_topic_id=13,
+        full_monitoring=True, active=True)
+    session.add(second)
+    session.flush()
+    second.flight_key = build_flight_key(second)
+    session.commit()
+    session.close()
+    scrape_calls = []
+
+    def fake_scrape(*_args, **_kwargs):
+        scrape_calls.append(True)
+        other = factory()
+        row = other.query(MonitoredSearch).filter_by(
+            id=second.id).first()
+        row.active = False
+        bump_lifecycle_revision(row)
+        other.commit()
+        other.close()
+        return None  # nessun risultato: nessun rollback
+
+    async def fake_alert(*_args, **_kwargs):
+        raise AssertionError("nessun alert atteso")
+
+    monkeypatch.setattr(run_scrape_once, "init_db", lambda: None)
+    monkeypatch.setattr(run_scrape_once, "SessionLocal", factory)
+    monkeypatch.setattr(run_scrape_once, "Bot", lambda token: object())
+    monkeypatch.setattr(run_scrape_once, "scrape_google", fake_scrape)
+    monkeypatch.setattr(run_scrape_once, "maybe_send_alert", fake_alert)
+    asyncio.run(run_scrape_once.main())
+    assert len(scrape_calls) == 1
+    check = factory()
+    assert check.query(PriceSnapshot).count() == 0
+    check.close()
+    engine.dispose()
