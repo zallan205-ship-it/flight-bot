@@ -53,12 +53,16 @@ def recalibrate(session: Session) -> None:
         if snapshot.search_departure_date is not None:
             period = snapshot.search_red_period_name
             departure = snapshot.search_departure_date
+            return_date = snapshot.search_return_date
         else:
             period = search.red_period_name
             departure = search.departure_date
+            return_date = search.return_date
         if period is None:
             continue
-        flight = (search.id, departure)
+        # Anche il ritorno nell'identita': cambiare solo il ritorno
+        # descrive un viaggio diverso (review CodeRabbit PR #21).
+        flight = (search.id, departure, return_date)
         current = cheapest_by_flight.get(flight)
         if current is None or snapshot.price_eur < current[0]:
             cheapest_by_flight[flight] = (

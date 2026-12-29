@@ -115,8 +115,22 @@ def _split_note_arg(args: list[str]) -> tuple[list[str], str | None]:
     return args[:index], _validate_note(" ".join(args[index + 1:]))
 
 
+def _departure_in_window(departure_time, fascia) -> bool:
+    """True se l'orario HH:MM cade nella fascia (minuti, inclusi)."""
+    if fascia is None:
+        return True
+    earliest, latest = fascia
+    try:
+        hour, minute = (int(part) for part in departure_time.split(":"))
+    except (ValueError, AttributeError):
+        return False
+    moment = hour * 60 + minute
+    return ((earliest is None or moment >= earliest)
+            and (latest is None or moment <= latest))
+
+
 def search_options(origin, destination, departure_date, return_date=None,
-                   max_results=6):
+                   max_results=6, fascia=None):
     """Opzioni /cerca: Ryanair prima, fallback SerpApi (decisione Alexander).
 
     Vale per ogni tratta, PSA<->CAG inclusa: se Ryanair vende il volo
@@ -134,15 +148,23 @@ def search_options(origin, destination, departure_date, return_date=None,
             "/cerca: fonte Ryanair non disponibile per %s->%s, provo SerpApi",
             origin, destination, exc_info=True)
         result = None
-    if result is not None:
+    if result is not None and _departure_in_window(
+            result.departure_time, fascia):
         return [FlightOption(
             price_eur=result.price_eur,
             departure_time=result.departure_time,
             return_time=result.return_time,
             airlines=["Ryanair"],
         )]
-    return _serpapi_options(origin, destination, departure_date, return_date,
-                            max_results=max_results)
+    # Ryanair fuori fascia (o assente): la fascia va applicata prima
+    # di scegliere la fonte, altrimenti un volo Ryanair mattutino
+    # bloccherebbe il fallback SerpApi con opzioni serali valide
+    # (review CodeRabbit PR #21). Filtro prima del limite risultati.
+    options = _serpapi_options(
+        origin, destination, departure_date, return_date,
+        max_results=max_results if fascia is None else max_results * 4)
+    return [o for o in options
+            if _departure_in_window(o.departure_time, fascia)][:max_results]
 
 
 async def monitora(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -443,7 +465,8 @@ async def _execute_cerca(reply_text, origin, destination, departure,
         with diagnostic_context(operation="manual_search", correlation_id=correlation_id,
                                 search_id=None, attempt=1):
             opzioni = await run_scrape(search_options, origin, destination, departure, return_date,
-                                       max_results=SEARCH_MAX_OPTIONS)
+                                       max_results=SEARCH_MAX_OPTIONS,
+                                       fascia=fascia)
     except ScraperError:
         # Errore tecnico dello scraper (rete, HTTP, consenso, parsing, risposta di
         # errore di Google): NON e' "nessun volo". Il dettaglio tecnico (traceback
@@ -474,19 +497,6 @@ async def _execute_cerca(reply_text, origin, destination, departure,
                        search_id=None, attempt=1)
         await reply_text(f"Errore durante la ricerca: {e}")
         return
-
-    if fascia is not None:
-        earliest, latest = fascia
-        def _in_fascia(option):
-            try:
-                hour, minute = (int(part) for part in
-                                option.departure_time.split(":"))
-            except (ValueError, AttributeError):
-                return False
-            moment = hour * 60 + minute
-            return ((earliest is None or moment >= earliest)
-                    and (latest is None or moment <= latest))
-        opzioni = [o for o in opzioni if _in_fascia(o)]
 
     if not opzioni:
         await reply_text(
@@ -557,6 +567,16 @@ async def gestisci_selezione(update: Update, context: ContextTypes.DEFAULT_TYPE)
             )
             return
         if existing:
+            # Riattivazione solo dal gruppo configurato, come
+            # /monitora: la selezione /cerca fuori gruppo non deve
+            # riattivare la riga condivisa (Major CodeRabbit PR #21).
+            # La creazione di un nuovo monitoraggio resta com'era.
+            chat = update.effective_chat
+            if chat is None or chat.id != TELEGRAM_CHAT_ID:
+                await query.edit_message_text(
+                    "La riattivazione di un monitoraggio eliminato è "
+                    "disponibile solo nel gruppo configurato del bot.")
+                return
             # Come /monitora: riattiva la stessa riga eliminata/scaduta,
             # con le fasce del volo appena scelto.
             existing.active = True
@@ -777,7 +797,7 @@ def _modify_search(session, search: MonitoredSearch, changes: dict,
         new_return = dates[1]
     else:
         new_return = search.return_date
-    if new_return is not None and new_return < new_departure:
+    if new_return is not None and new_return.date() < new_departure.date():
         raise ValueError(
             "La data di ritorno attuale è prima della nuova andata: "
             "indica anche la nuova data di ritorno o senza-ritorno.")
@@ -1018,7 +1038,7 @@ async def gestisci_pulsanti_elenco(update: Update,
             if query.message is not None:
                 await query.message.reply_text(
                     f"✏️ {_describe_search(search)}\n\nCosa vuoi cambiare?",
-                    reply_markup=_modifica_menu_keyboard(search.id))
+                    reply_markup=_modifica_menu_keyboard(search.id, token=state["token"]))
             return
         if action == "del":
             await query.answer()
@@ -1053,7 +1073,11 @@ async def gestisci_pulsanti_elenco(update: Update,
                 f"Storico conservato per le statistiche.")
     else:
         text = f"{flight_key} non è più attivo: niente da eliminare."
-    await query.answer(text)
+    # Ack breve: la descrizione completa (con nota) puo' superare il
+    # limite Telegram per answerCallbackQuery (200 caratteri) e
+    # bloccare l'edit di conferma dopo l'eliminazione gia' committata.
+    await query.answer("Fatto 🗑" if outcome in ("deleted", "demoted")
+                       else "Niente da eliminare.")
     try:
         await query.edit_message_text(text)
     except Exception:
@@ -1071,6 +1095,7 @@ async def gestisci_pulsanti_elenco(update: Update,
 # ---------------------------------------------------------------------------
 
 import calendar as _calendar
+import secrets as _secrets
 from datetime import date as _date, timedelta as _timedelta
 
 _WIZARD_TIMEOUT = _timedelta(minutes=15)
@@ -1097,8 +1122,12 @@ def _wizard_state(context) -> dict | None:
 
 
 def _wizard_start(context, kind: str, **extra) -> dict:
+    # Token di sessione: ogni pulsante guidato lo porta in coda al
+    # callback e il gestore rifiuta pulsanti di sessioni precedenti
+    # (un vecchio pulsante non deve agire sul monitoraggio della
+    # sessione nuova allo stesso passo). Review CodeRabbit PR #21.
     state = {"kind": kind, "step": None, "started_at": datetime.now(),
-             **extra}
+             "token": _secrets.token_hex(4), **extra}
     context.user_data["wizard"] = state
     return state
 
@@ -1107,62 +1136,72 @@ def _wizard_clear(context) -> None:
     context.user_data.pop("wizard", None)
 
 
-def _cancel_button() -> list:
-    return [InlineKeyboardButton("↩️ Annulla", callback_data="wiz|cancel")]
+def _wiz_suffix(token) -> str:
+    return f"|~{token}" if token else ""
+
+
+def _cancel_button(token=None) -> list:
+    return [InlineKeyboardButton(
+        "↩️ Annulla", callback_data=f"wiz|cancel{_wiz_suffix(token)}")]
 
 
 def _calendar_keyboard(year: int, month: int, min_date: _date,
-                       step: str) -> InlineKeyboardMarkup:
+                       step: str, token=None) -> InlineKeyboardMarkup:
+    suffix = _wiz_suffix(token)
     """Calendario inline: giorni passati non selezionabili, nav mesi."""
     rows = [[InlineKeyboardButton(
-        f"{_MONTH_NAMES[month - 1]} {year}", callback_data="wiz|noop")]]
-    rows.append([InlineKeyboardButton(day, callback_data="wiz|noop")
+        f"{_MONTH_NAMES[month - 1]} {year}", callback_data=f"wiz|noop{suffix}")]]
+    rows.append([InlineKeyboardButton(day, callback_data=f"wiz|noop{suffix}")
                  for day in ("Lu", "Ma", "Me", "Gi", "Ve", "Sa", "Do")])
     for week in _calendar.monthcalendar(year, month):
         row = []
         for day in week:
             if day == 0:
-                row.append(InlineKeyboardButton(" ", callback_data="wiz|noop"))
+                row.append(InlineKeyboardButton(" ", callback_data=f"wiz|noop{suffix}"))
                 continue
             current = _date(year, month, day)
             if current < min_date:
                 row.append(InlineKeyboardButton(
-                    "·", callback_data="wiz|noop"))
+                    "·", callback_data=f"wiz|noop{suffix}"))
             else:
                 row.append(InlineKeyboardButton(
                     str(day),
-                    callback_data=f"wiz|cal|{step}|{current.isoformat()}"))
+                    callback_data=f"wiz|cal|{step}|{current.isoformat()}{suffix}"))
         rows.append(row)
     prev_year, prev_month = (year - 1, 12) if month == 1 else (year, month - 1)
     next_year, next_month = (year + 1, 1) if month == 12 else (year, month + 1)
     nav = []
     if (prev_year, prev_month) >= (min_date.year, min_date.month):
         nav.append(InlineKeyboardButton(
-            "◀", callback_data=f"wiz|nav|{step}|{prev_year}-{prev_month:02d}"))
+            "◀", callback_data=f"wiz|nav|{step}|{prev_year}-{prev_month:02d}{suffix}"))
     nav.append(InlineKeyboardButton(
-        "▶", callback_data=f"wiz|nav|{step}|{next_year}-{next_month:02d}"))
+        "▶", callback_data=f"wiz|nav|{step}|{next_year}-{next_month:02d}{suffix}"))
     rows.append(nav)
     if step in ("ret", "modret"):
         rows.append([InlineKeyboardButton(
-            "Solo andata", callback_data="wiz|oneway")])
-    rows.append(_cancel_button())
+            "Solo andata", callback_data=f"wiz|oneway{suffix}")])
+    rows.append(_cancel_button(token))
     return InlineKeyboardMarkup(rows)
 
 
-def _airport_keyboard(step: str, exclude: str | None = None):
-    rows = [[InlineKeyboardButton(label, callback_data=f"wiz|{step}|{code}")]
+def _airport_keyboard(step: str, exclude: str | None = None, token=None):
+    suffix = _wiz_suffix(token)
+    rows = [[InlineKeyboardButton(
+        label, callback_data=f"wiz|{step}|{code}{suffix}")]
             for code, label in _FREQUENT_AIRPORTS if code != exclude]
     rows.append([InlineKeyboardButton(
         "Altro aeroporto (scrivi il codice IATA)",
-        callback_data=f"wiz|altro|{step}")])
-    rows.append(_cancel_button())
+        callback_data=f"wiz|altro|{step}{suffix}")])
+    rows.append(_cancel_button(token))
     return InlineKeyboardMarkup(rows)
 
 
-def _fascia_keyboard(step: str) -> InlineKeyboardMarkup:
-    rows = [[InlineKeyboardButton(label, callback_data=f"wiz|fascia|{step}|{code}")]
+def _fascia_keyboard(step: str, token=None) -> InlineKeyboardMarkup:
+    suffix = _wiz_suffix(token)
+    rows = [[InlineKeyboardButton(
+        label, callback_data=f"wiz|fascia|{step}|{code}{suffix}")]
             for code, label, _window in _FASCIA_PRESETS]
-    rows.append(_cancel_button())
+    rows.append(_cancel_button(token))
     return InlineKeyboardMarkup(rows)
 
 
@@ -1183,7 +1222,7 @@ async def _start_cerca_wizard(update, context):
     state["step"] = "origin"
     await update.message.reply_text(
         "🔎 Ricerca guidata — da dove parti?",
-        reply_markup=_airport_keyboard("origin"))
+        reply_markup=_airport_keyboard("origin", token=state["token"]))
 
 
 async def _start_modifica_wizard(update, context):
@@ -1209,27 +1248,33 @@ async def _start_modifica_wizard(update, context):
         return
     state = _wizard_start(context, "modifica")
     state["step"] = "modsel"
-    rows = [[InlineKeyboardButton(label, callback_data=f"wiz|modsel|{sid}")]
+    rows = [[InlineKeyboardButton(label, callback_data=f"wiz|modsel|{sid}|~{state['token']}")]
             for sid, label in described]
-    rows.append(_cancel_button())
+    rows.append(_cancel_button(state["token"]))
     await update.message.reply_text(
         "✏️ Modifica guidata — quale monitoraggio?",
         reply_markup=InlineKeyboardMarkup(rows))
 
 
-def _modifica_menu_keyboard(search_id: int) -> InlineKeyboardMarkup:
+def _modifica_menu_keyboard(search_id: int, token=None) -> InlineKeyboardMarkup:
+    suffix = _wiz_suffix(token)
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📅 Cambia date",
-                              callback_data=f"wiz|modmenu|date|{search_id}")],
-        [InlineKeyboardButton("🕐 Fascia andata",
-                              callback_data=f"wiz|modmenu|fascia_andata|{search_id}"),
-         InlineKeyboardButton("🕐 Fascia ritorno",
-                              callback_data=f"wiz|modmenu|fascia_ritorno|{search_id}")],
-        [InlineKeyboardButton("📝 Nota",
-                              callback_data=f"wiz|modmenu|nota|{search_id}"),
-         InlineKeyboardButton("🗑 Rimuovi nota",
-                              callback_data=f"wiz|modmenu|nota_rimuovi|{search_id}")],
-        _cancel_button(),
+        [InlineKeyboardButton(
+            "📅 Cambia date",
+            callback_data=f"wiz|modmenu|date|{search_id}{suffix}")],
+        [InlineKeyboardButton(
+            "🕐 Fascia andata",
+            callback_data=f"wiz|modmenu|fascia_andata|{search_id}{suffix}"),
+         InlineKeyboardButton(
+            "🕐 Fascia ritorno",
+            callback_data=f"wiz|modmenu|fascia_ritorno|{search_id}{suffix}")],
+        [InlineKeyboardButton(
+            "📝 Nota",
+            callback_data=f"wiz|modmenu|nota|{search_id}{suffix}"),
+         InlineKeyboardButton(
+            "🗑 Rimuovi nota",
+            callback_data=f"wiz|modmenu|nota_rimuovi|{search_id}{suffix}")],
+        _cancel_button(token),
     ])
 
 
@@ -1282,11 +1327,21 @@ async def gestisci_guidata(update: Update,
             show_alert=True)
         return
     parts = (query.data or "").split("|")
+    # Token di sessione in coda: pulsanti di una sessione precedente
+    # (o senza token) non agiscono sulla sessione corrente.
+    callback_token = None
+    if parts and parts[-1].startswith("~"):
+        callback_token = parts.pop()[1:]
     action = parts[1] if len(parts) > 1 else ""
     if action == "noop":
         await query.answer()
         return
     state = _wizard_state(context)
+    if state is not None and callback_token != state.get("token"):
+        await query.answer(
+            "Pulsante di una sessione precedente: usa l'ultimo "
+            "messaggio della procedura.", show_alert=True)
+        return
     if action == "cancel":
         _wizard_clear(context)
         await query.answer("Procedura annullata.")
@@ -1310,7 +1365,7 @@ async def gestisci_guidata(update: Update,
                 await query.answer()
                 await _wizard_edit(
                     query, f"🔎 Da {code} — dove vai?",
-                    _airport_keyboard("dest", exclude=code))
+                    _airport_keyboard("dest", exclude=code, token=state["token"]))
             else:
                 state["step"] = "dep"
                 await query.answer()
@@ -1318,7 +1373,7 @@ async def gestisci_guidata(update: Update,
                     query,
                     f"🔎 {state['origin']} → {code} — data di andata?",
                     _calendar_keyboard(today.year, today.month, today,
-                                       "dep"))
+                                       "dep", token=state["token"]))
             return
         if action == "altro" and state["step"] == parts[2]:
             state["step"] = f"{parts[2]}_text"
@@ -1336,7 +1391,7 @@ async def gestisci_guidata(update: Update,
             await _wizard_edit(
                 query,
                 f"🔎 {state['origin']} → {state['dest']} — {label}?",
-                _calendar_keyboard(year, month, min_date, parts[2]))
+                _calendar_keyboard(year, month, min_date, parts[2], token=state["token"]))
             return
         if action == "cal" and state["step"] == parts[2]:
             chosen = _date.fromisoformat(parts[3])
@@ -1351,7 +1406,7 @@ async def gestisci_guidata(update: Update,
                     query,
                     f"🔎 Andata {chosen:%d/%m/%Y} — data di ritorno?",
                     _calendar_keyboard(chosen.year, chosen.month, chosen,
-                                       "ret"))
+                                       "ret", token=state["token"]))
             else:
                 if chosen < state["dep_date"]:
                     await query.answer(
@@ -1363,7 +1418,7 @@ async def gestisci_guidata(update: Update,
                 await query.answer()
                 await _wizard_edit(
                     query, "🔎 Fascia oraria di partenza preferita?",
-                    _fascia_keyboard("cerca"))
+                    _fascia_keyboard("cerca", token=state["token"]))
             return
         if action == "oneway" and state["step"] == "ret":
             state["ret_date"] = None
@@ -1371,7 +1426,7 @@ async def gestisci_guidata(update: Update,
             await query.answer()
             await _wizard_edit(
                 query, "🔎 Fascia oraria di partenza preferita?",
-                _fascia_keyboard("cerca"))
+                _fascia_keyboard("cerca", token=state["token"]))
             return
         if action == "fascia" and state["step"] == "fascia" \
                 and parts[2] == "cerca":
@@ -1390,8 +1445,8 @@ async def gestisci_guidata(update: Update,
             await query.answer()
             await _wizard_edit(query, text, InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔎 Cerca",
-                                      callback_data="wiz|confirm")],
-                _cancel_button(),
+                                      callback_data=f"wiz|confirm|~{state['token']}")],
+                _cancel_button(state["token"]),
             ]))
             return
         if action == "confirm" and state["step"] == "confirm":
@@ -1435,7 +1490,7 @@ async def gestisci_guidata(update: Update,
             await query.answer()
             await _wizard_edit(
                 query, f"✏️ {described}\n\nCosa vuoi cambiare?",
-                _modifica_menu_keyboard(search_id))
+                _modifica_menu_keyboard(search_id, token=state["token"]))
             return
         if action == "modmenu" and state["step"] == "modmenu":
             choice, search_id = parts[2], int(parts[3])
@@ -1448,7 +1503,7 @@ async def gestisci_guidata(update: Update,
                 await _wizard_edit(
                     query, "📅 Nuova data di andata?",
                     _calendar_keyboard(today.year, today.month, today,
-                                       "moddep"))
+                                       "moddep", token=state["token"]))
                 return
             if choice in ("fascia_andata", "fascia_ritorno"):
                 state["step"] = choice
@@ -1456,7 +1511,7 @@ async def gestisci_guidata(update: Update,
                 leg = "andata" if choice == "fascia_andata" else "ritorno"
                 await _wizard_edit(
                     query, f"🕐 Nuova fascia {leg}?",
-                    _fascia_keyboard(choice))
+                    _fascia_keyboard(choice, token=state["token"]))
                 return
             if choice == "nota":
                 state["step"] = "nota_text"
@@ -1479,7 +1534,7 @@ async def gestisci_guidata(update: Update,
             label = "andata" if parts[2] == "moddep" else "ritorno"
             await _wizard_edit(
                 query, f"📅 Nuova data di {label}?",
-                _calendar_keyboard(year, month, min_date, parts[2]))
+                _calendar_keyboard(year, month, min_date, parts[2], token=state["token"]))
             return
         if action == "cal" and state["step"] == parts[2] \
                 and parts[2] in ("moddep", "modret"):
@@ -1495,7 +1550,7 @@ async def gestisci_guidata(update: Update,
                     query,
                     f"📅 Andata {chosen:%d/%m/%Y} — nuova data di ritorno?",
                     _calendar_keyboard(chosen.year, chosen.month, chosen,
-                                       "modret"))
+                                       "modret", token=state["token"]))
                 return
             if chosen < state["mod_dep_date"]:
                 await query.answer(
@@ -1565,13 +1620,14 @@ async def gestisci_testo_guidato(update: Update,
             state["step"] = "dest"
             await update.message.reply_text(
                 f"🔎 Da {code} — dove vai?",
-                reply_markup=_airport_keyboard("dest", exclude=code))
+                reply_markup=_airport_keyboard("dest", exclude=code, token=state["token"]))
         else:
             state["step"] = "dep"
             await update.message.reply_text(
                 f"🔎 {state['origin']} → {code} — data di andata?",
                 reply_markup=_calendar_keyboard(
-                    today.year, today.month, today, "dep"))
+                    today.year, today.month, today, "dep",
+                    token=state["token"]))
         return
 
     if step == "nota_text":

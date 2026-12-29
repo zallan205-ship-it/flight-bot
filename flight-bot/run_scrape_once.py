@@ -67,6 +67,12 @@ async def main():
             print(f"- {search.flight_key}: {search.origin} -> {search.destination}, "
                   f"andata {search.departure_date:%d/%m/%Y}...")
 
+            # Impronta prima dello scraping: se /modifica o /elimina
+            # committano mentre lo scraper e' in volo, il risultato
+            # vecchio va scartato, non salvato sulle nuove date
+            # (review CodeRabbit PR #21, come nello scheduler).
+            from scheduler import _search_fingerprint
+            fingerprint = _search_fingerprint(search)
             try:
                 result = scrape_google(
                     search.origin, search.destination,
@@ -82,6 +88,11 @@ async def main():
                 continue
 
             print(f"  Trovato: {result.price_eur}€ alle {result.departure_time}")
+            session.expire(search)
+            if _search_fingerprint(search) != fingerprint:
+                print("  Risultato scartato: monitoraggio modificato o "
+                      "eliminato durante lo scraping.")
+                continue
 
             from models import PriceSnapshot
             snapshot = PriceSnapshot(

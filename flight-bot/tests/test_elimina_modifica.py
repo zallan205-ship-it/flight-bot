@@ -479,6 +479,11 @@ def wizard_context():
     return SimpleNamespace(args=[], user_data={})
 
 
+def wiz(context, data):
+    """Callback guidato con il token della sessione corrente."""
+    return f"{data}|~{context.user_data['wizard']['token']}"
+
+
 def test_cerca_wizard_full_flow(bot_session, monkeypatch):
     executed = {}
 
@@ -499,7 +504,7 @@ def test_cerca_wizard_full_flow(bot_session, monkeypatch):
                  f"wiz|cal|dep|{dep.isoformat()}",
                  f"wiz|cal|ret|{ret.isoformat()}",
                  "wiz|fascia|cerca|mattina", "wiz|confirm"):
-        update, _ctx, query = make_callback(data)
+        update, _ctx, query = make_callback(wiz(context, data))
         asyncio.run(bot.gestisci_guidata(update, context))
     assert executed["origin"] == "PSA" and executed["dest"] == "CAG"
     assert executed["dep"].date() == dep
@@ -524,7 +529,7 @@ def test_cerca_wizard_text_iata_and_oneway(bot_session, monkeypatch):
     context = wizard_context()
     update, _ = make_update([])
     asyncio.run(bot.cerca(update, context))
-    update, _ctx, _q = make_callback("wiz|altro|origin")
+    update, _ctx, _q = make_callback(wiz(context, "wiz|altro|origin"))
     asyncio.run(bot.gestisci_guidata(update, context))
     text_update = SimpleNamespace(
         message=SimpleNamespace(text="fco", reply_text=AsyncMock()),
@@ -534,7 +539,7 @@ def test_cerca_wizard_text_iata_and_oneway(bot_session, monkeypatch):
     future = (datetime.now() + timedelta(days=10)).date()
     for data in ("wiz|dest|CAG", f"wiz|cal|dep|{future.isoformat()}",
                  "wiz|oneway", "wiz|fascia|cerca|tutto", "wiz|confirm"):
-        update, _ctx, query = make_callback(data)
+        update, _ctx, query = make_callback(wiz(context, data))
         asyncio.run(bot.gestisci_guidata(update, context))
     assert executed == {"origin": "FCO", "dest": "CAG", "ret": None}
 
@@ -546,7 +551,7 @@ def test_wizard_cancel_expired_and_wrong_chat(bot_session):
     update, _ctx, query = make_callback("wiz|origin|PSA", chat_id=999)
     asyncio.run(bot.gestisci_guidata(update, context))
     assert context.user_data["wizard"]["step"] == "origin"
-    update, _ctx, query = make_callback("wiz|cancel")
+    update, _ctx, query = make_callback(wiz(context, "wiz|cancel"))
     asyncio.run(bot.gestisci_guidata(update, context))
     assert "wizard" not in context.user_data
     # Sessione scaduta.
@@ -580,7 +585,7 @@ def test_modifica_wizard_dates_and_note(bot_session):
                  f"wiz|modmenu|date|{search.id}",
                  f"wiz|cal|moddep|{future.isoformat()}",
                  f"wiz|cal|modret|{ret.isoformat()}"):
-        update, _ctx, query = make_callback(data)
+        update, _ctx, query = make_callback(wiz(context, data))
         asyncio.run(bot.gestisci_guidata(update, context))
     assert search.departure_date.date() == future
     assert search.return_date.date() == ret
@@ -592,7 +597,7 @@ def test_modifica_wizard_dates_and_note(bot_session):
     asyncio.run(bot.modifica(update, context))
     for data in (f"wiz|modsel|{search.id}",
                  f"wiz|modmenu|nota|{search.id}"):
-        update, _ctx, query = make_callback(data)
+        update, _ctx, query = make_callback(wiz(context, data))
         asyncio.run(bot.gestisci_guidata(update, context))
     text_update = SimpleNamespace(
         message=SimpleNamespace(text="anniversario", reply_text=AsyncMock()),
@@ -819,3 +824,136 @@ def test_backfill_snapshot_metadata_idempotent(tmp_path):
         assert snap.search_return_date == datetime(2027, 2, 7)
         assert snap.search_red_period_name is None
     engine.dispose()
+
+
+# ------------------------------------------- review CodeRabbit PR #21, giro 2
+
+def test_selection_reactivation_group_only(bot_session):
+    search = make_search(bot_session)
+    bot._delete_search(bot_session, search)
+    bot_session.commit()
+    data = "sel|PSA|CAG|20270206|10:00|20270207|11:00"
+    update, context, query = make_callback(data, chat_id=999)
+    asyncio.run(bot.gestisci_selezione(update, context))
+    assert search.active is False
+    assert "gruppo configurato" in query.edit_message_text.await_args.args[0]
+    update, context, query = make_callback(data)
+    asyncio.run(bot.gestisci_selezione(update, context))
+    assert search.active is True
+
+
+def test_search_options_window_applied_before_provider(monkeypatch):
+    from scrapers import FlightOption
+    monkeypatch.setattr(bot, "_ryanair_price", lambda *a, **k: SimpleNamespace(
+        price_eur=50.0, departure_time="09:00", return_time=None))
+    monkeypatch.setattr(bot, "_serpapi_options", lambda *a, **k: [
+        FlightOption(price_eur=70.0, departure_time="19:00",
+                     return_time=None, airlines=["Altra"])])
+    # Ryanair mattutino fuori fascia serale: fallback SerpApi usato.
+    options = bot.search_options(
+        "PSA", "CAG", datetime(2027, 2, 6), fascia=(1080, 1439))
+    assert [o.departure_time for o in options] == ["19:00"]
+    # Senza fascia: Ryanair resta la prima scelta.
+    options = bot.search_options("PSA", "CAG", datetime(2027, 2, 6))
+    assert [o.departure_time for o in options] == ["09:00"]
+
+
+def test_wizard_stale_session_button_rejected(bot_session):
+    context = wizard_context()
+    update, _ = make_update([])
+    asyncio.run(bot.cerca(update, context))
+    old_token = context.user_data["wizard"]["token"]
+    # Nuova sessione: il pulsante della precedente non agisce.
+    update, _ = make_update([])
+    asyncio.run(bot.cerca(update, context))
+    assert context.user_data["wizard"]["token"] != old_token
+    update, _ctx, query = make_callback(f"wiz|origin|PSA|~{old_token}")
+    asyncio.run(bot.gestisci_guidata(update, context))
+    assert context.user_data["wizard"]["step"] == "origin"
+    assert "sessione precedente" in query.answer.await_args.args[0]
+    # Anche un annulla vecchio non chiude la sessione nuova.
+    update, _ctx, query = make_callback(f"wiz|cancel|~{old_token}")
+    asyncio.run(bot.gestisci_guidata(update, context))
+    assert "wizard" in context.user_data
+
+
+def test_delete_callback_ack_short_with_long_note(bot_session):
+    search = make_search(bot_session)
+    search.note = "x" * 120
+    bot_session.commit()
+    update, context, query = make_callback(
+        f"delok|{search.id}|{lifecycle_revision_of(search)}")
+    asyncio.run(bot.gestisci_pulsanti_elenco(update, context))
+    assert search.active is False
+    assert len(query.answer.await_args.args[0]) <= 200
+    assert "x" * 120 in query.edit_message_text.await_args.args[0]
+
+
+def test_modify_legacy_same_day_return_stays_editable(session):
+    legacy = MonitoredSearch(
+        origin="PSA", destination="CAG",
+        departure_date=datetime(2027, 2, 6, 17),
+        return_date=datetime(2027, 2, 7, 17),
+        monitor_type=MonitorType.AUTO_WEEKEND, telegram_topic_id=11,
+        full_monitoring=True)
+    session.add(legacy)
+    session.flush()
+    legacy.flight_key = build_flight_key(legacy)
+    session.commit()
+    changes = bot._parse_modifica_args(["06-02-2027", "06-02-2027"])
+    bot._modify_search(session, legacy, changes)
+    session.commit()
+    # Modifica successiva (solo nota) non deve fallire sull'ordinamento.
+    changes = bot._parse_modifica_args(["nota", "ok"])
+    bot._modify_search(session, legacy, changes)
+    session.commit()
+    assert legacy.note == "ok"
+
+
+def test_calibration_identity_includes_return_date(session):
+    from calibration import recalibrate
+    from models import RedPeriodCalibration
+    # 7 configurazioni Ferragosto + 1 con stesso andata, ritorno
+    # diverso: 8 campioni solo se il ritorno distingue il viaggio.
+    for i in range(7):
+        search = MonitoredSearch(
+            origin="PSA", destination="CAG",
+            departure_date=datetime(2027, 8, 1 + i),
+            return_date=datetime(2027, 8, 3 + i),
+            monitor_type=MonitorType.MANUAL, telegram_topic_id=13,
+            red_period_name="Ferragosto")
+        session.add(search)
+        session.flush()
+        search.flight_key = build_flight_key(search)
+        _add_snapshot_with_metadata(session, search, 100.0, BASE_TIME)
+    search = session.query(MonitoredSearch).first()
+    snap = PriceSnapshot(
+        search_id=search.id, source="ryanair", price_eur=90.0,
+        days_before_departure=60, scraped_at=BASE_TIME,
+        search_departure_date=search.departure_date,
+        search_return_date=datetime(2027, 8, 10),
+        search_red_period_name="Ferragosto")
+    session.add(snap)
+    session.commit()
+    recalibrate(session)
+    calibration = session.query(RedPeriodCalibration).one()
+    assert calibration.sample_count == 8
+
+
+def test_alert_reread_after_concurrent_modify_other_session(session):
+    # Copre davvero la rilettura: la modifica committata da un'altra
+    # sessione non e' visibile all'oggetto in questa sessione finche'
+    # maybe_send_alert non lo rilegge dopo il lock.
+    search = make_search(session)
+    candidate = add_snapshot(session, search, "ryanair", 40.0, BASE_TIME)
+    factory = sessionmaker(bind=session.get_bind(),
+                           expire_on_commit=False)
+    with factory() as other:
+        other_search = other.get(MonitoredSearch, search.id)
+        changes = bot._parse_modifica_args(["20-02-2027", "22-02-2027"])
+        bot._modify_search(other, other_search, changes,
+                           now=BASE_TIME + timedelta(hours=1))
+        other.commit()
+    assert search.alert_baseline_reset_at is None  # copia stale
+    assert run_alert(session, search, candidate
+                     ).send_message.await_count == 0

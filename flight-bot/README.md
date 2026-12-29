@@ -62,8 +62,9 @@ alert. `/cerca` e `/modifica` senza argomenti (come toccandoli dal menu
 "/") avviano procedure guidate a pulsanti: aeroporti frequenti o codice
 IATA scritto a mano, calendario inline con navigazione mesi (giorni
 passati non selezionabili, ritorno non prima dell'andata, sola andata),
-fasce orarie a pulsanti, riepilogo e conferma. Le forme testuali
-restano invariate.
+fasce orarie a pulsanti; la /cerca guidata mostra riepilogo e chiede
+conferma prima di cercare, mentre le modifiche guidate si salvano
+subito a ogni scelta. Le forme testuali restano invariate.
 
 Fonti prezzi (decisione 2026-12-18): weekend automatici PSA-CAG Ryanair
 con fallback Google Flights (`fast-flights`); `/cerca` Ryanair con
