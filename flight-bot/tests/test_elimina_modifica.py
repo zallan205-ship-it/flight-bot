@@ -196,6 +196,34 @@ def test_demotion_outside_auto_config_deactivates(session):
     assert session.query(PriceSnapshot).count() == 1
 
 
+def test_demotion_nine_day_pair_deactivates(session):
+    """Sesto giro CodeRabbit: sabato->lunedi' di nove giorni ha i
+    giorni della settimana giusti ma non e' la coppia generata dalla
+    configurazione automatica (ritorno due giorni dopo): de-promosso
+    va disattivato subito, non dichiarato tornato automatico."""
+    promoted = make_search(session, monitor_type=MonitorType.AUTO_WEEKEND,
+                           full_monitoring=True, topic=13,
+                           departure_day=6, return_day=15)
+    promoted.origin, promoted.destination = "CAG", "PSA"
+    session.commit()
+    assert bot._delete_search(session, promoted) == "demoted_deactivated"
+    session.commit()
+    assert promoted.active is False
+    assert promoted.full_monitoring is False
+
+
+def test_delete_confirmation_discloses_possible_deactivation(session):
+    """Sesto giro CodeRabbit: la conferma /elimina di un promosso deve
+    dichiarare prima della conferma che date fuori configurazione
+    automatica (o senza ritorno) portano alla disattivazione."""
+    promoted = make_search(session, monitor_type=MonitorType.AUTO_WEEKEND,
+                           full_monitoring=True, topic=13,
+                           departure_day=6, return_day=None)
+    text = bot._delete_confirmation_text(promoted)
+    assert "disattivato" in text
+    assert "fuori configurazione" in text
+
+
 def test_wizard_prompt_mentions_requesting_user():
     """Quarto giro CodeRabbit: ForceReply selettivo raggiunge solo
     gli utenti menzionati (il prompt risponde a un menu del bot)."""

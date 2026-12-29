@@ -399,38 +399,36 @@ def _apply_windows(search: MonitoredSearch, combination: Combination) -> None:
         if return_leg.latest_minute is not None else None)
 
 
-def restore_configured_windows(session, search: MonitoredSearch) -> bool:
+def restore_configured_windows(session, search: MonitoredSearch,
+                               horizon_weeks: int) -> bool:
     """Ripristina le fasce automatiche configurate su una ricerca.
 
     Alla de-promozione di un promosso con fascia esplicita (/modifica)
     azzerare solo explicit_window_override lascerebbe in vigore la
     fascia del promosso fino alla sync successiva (review CodeRabbit
-    PR #21): qui la combinazione configurata corrispondente a rotta e
-    giorni di andata/ritorno viene riapplicata subito. Ritorna False
-    se nessuna combinazione configurata corrisponde (date modificate
-    fuori configurazione: la sync la disattivera' come non desiderata).
+    PR #21): qui la combinazione configurata corrispondente viene
+    riapplicata subito. La corrispondenza e' sulla coppia esatta di
+    date generata dalla configurazione nell'orizzonte, non sui soli
+    giorni della settimana: un sabato->lunedi' di nove giorni non e'
+    la combinazione automatica (ritorno due giorni dopo) e la sync
+    lo disattiverebbe senza avvisare (review CodeRabbit PR #21).
+    Ritorna False se nessuna combinazione generata corrisponde
+    (date fuori configurazione o senza ritorno).
     """
     if search.return_date is None:
         return False
     config = load_config(session)
-    for schema_key, schema in SCHEMAS.items():
-        if (schema.origin, schema.destination) != \
+    for combination in generate_combinations(config, horizon_weeks):
+        if (combination.origin, combination.destination) != \
                 (search.origin, search.destination):
             continue
-        return_leg = config[schema_key][schema.return_leg]
-        if return_leg.weekday != search.return_date.weekday():
+        if combination.departure_date.date() != \
+                search.departure_date.date():
             continue
-        for leg_key in schema.outbound_legs:
-            outbound = config[schema_key][leg_key]
-            if outbound.weekday != search.departure_date.weekday():
-                continue
-            _apply_windows(search, Combination(
-                schema_key=schema_key, origin=schema.origin,
-                destination=schema.destination,
-                departure_date=search.departure_date,
-                return_date=search.return_date,
-                outbound=outbound, return_leg=return_leg))
-            return True
+        if combination.return_date.date() != search.return_date.date():
+            continue
+        _apply_windows(search, combination)
+        return True
     return False
 
 

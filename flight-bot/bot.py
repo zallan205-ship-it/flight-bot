@@ -696,7 +696,8 @@ def _delete_search(session, search: MonitoredSearch) -> str:
         # Fasce automatiche configurate subito, non alla prossima
         # sync: la fascia esplicita del promosso non deve restare in
         # vigore da automatico (review CodeRabbit PR #21).
-        restored = restore_configured_windows(session, search)
+        restored = restore_configured_windows(
+            session, search, WEEKENDS_HORIZON_TO_TRACK)
         if not restored:
             # Date fuori configurazione automatica (es. modificate da
             # promosso): la sync disattiverebbe la riga come non
@@ -887,9 +888,13 @@ def _confirmation_keyboard(search: MonitoredSearch) -> InlineKeyboardMarkup:
 
 def _delete_confirmation_text(search: MonitoredSearch) -> str:
     if search.monitor_type == MonitorType.AUTO_WEEKEND:
-        effect = ("È un promosso: tornerà monitoraggio automatico "
-                  "(niente più rincari, alert nel topic di rotta). "
-                  "Storico conservato.")
+        effect = ("È un promosso: se le date sono nella "
+                  "configurazione automatica tornerà monitoraggio "
+                  "automatico (niente più rincari, alert nel topic "
+                  "di rotta); se le date sono fuori configurazione "
+                  "(modificate o senza ritorno) verrà disattivato: "
+                  "niente più controlli né alert. "
+                  "Storico conservato in entrambi i casi.")
     else:
         effect = ("Il monitoraggio verrà disattivato: niente più "
                   "controlli né alert. Storico conservato per le "
