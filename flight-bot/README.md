@@ -48,7 +48,15 @@ degli alert (i prezzi delle vecchie date restano per le statistiche ma
 non generano confronti), il cambio sola fascia mantiene la continuità.
 Ricreare con `/monitora` la stessa configurazione di un monitoraggio
 eliminato riattiva la stessa riga (storico e limite giornaliero SerpApi
-conservati). Solo nel gruppo configurato.
+conservati). Solo nel gruppo configurato. Ogni monitoraggio può avere
+una nota libera (`/monitora ... nota testo`, `/modifica CHIAVE nota
+testo`, `nota rimuovi` la cancella), mostrata in `/elenco` e negli
+alert. `/cerca` e `/modifica` senza argomenti (come toccandoli dal menu
+"/") avviano procedure guidate a pulsanti: aeroporti frequenti o codice
+IATA scritto a mano, calendario inline con navigazione mesi (giorni
+passati non selezionabili, ritorno non prima dell'andata, sola andata),
+fasce orarie a pulsanti, riepilogo e conferma. Le forme testuali
+restano invariate.
 
 Fonti prezzi (decisione 2026-12-18): weekend automatici PSA-CAG Ryanair
 con fallback Google Flights (`fast-flights`); `/cerca` Ryanair con

@@ -1,4 +1,5 @@
 import asyncio
+import html
 from contextlib import asynccontextmanager
 from datetime import datetime
 
@@ -416,6 +417,10 @@ def _build_alert_message(session: Session, search: MonitoredSearch, snapshot: Pr
         price_line,
         f"Fonte: {_source_label(snapshot.source)}",
     ]
+
+    note = getattr(search, "note", None)
+    if note:
+        lines.append(f"📝 {html.escape(note)}")
 
     if previous_source is not None:
         lines.append(

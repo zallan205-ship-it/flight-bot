@@ -20,6 +20,7 @@ _ADDITIVE_COLUMNS = [
     ("monitored_search", "earliest_return_minute", "INTEGER"),
     ("monitored_search", "latest_return_minute", "INTEGER"),
     ("monitored_search", "alert_baseline_reset_at", "TIMESTAMP"),
+    ("monitored_search", "note", "VARCHAR(200)"),
 ]
 
 

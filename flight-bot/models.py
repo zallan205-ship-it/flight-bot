@@ -74,6 +74,10 @@ class MonitoredSearch(Base):
     # NULL = nessuna baseline azzerata. Colonna additive idempotente
     # in db.init_db.
     alert_baseline_reset_at = Column(DateTime, nullable=True)
+    # Nota libera opzionale di Alexander (es. "weekend con lei"),
+    # mostrata in /elenco e negli alert. Colonna additive idempotente
+    # in db.init_db (2026-12-29).
+    note = Column(String(200), nullable=True)
 
     price_snapshots = relationship("PriceSnapshot", back_populates="search")
 

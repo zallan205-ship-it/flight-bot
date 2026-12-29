@@ -57,7 +57,8 @@ import re
 from datetime import datetime
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
+from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
+                          ContextTypes, MessageHandler, filters)
 
 from config import (
     AUTO_ROUTES, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TOPIC_MANUAL,
@@ -86,6 +87,29 @@ from diagnostics import diagnostic_context, emit_exception, new_id
 logger = logging.getLogger("flight_bot.bot")
 
 FLIGHT_KEY_PATTERN = re.compile(r"^[A-Z]{6}\d{4,}$")  # es. PSACAG0491; id >9999: PSACAG10000
+
+NOTE_MAX_LENGTH = 120
+
+
+def _validate_note(text: str) -> str:
+    """Nota libera del monitoraggio: testo breve su una riga."""
+    cleaned = " ".join(text.split())
+    if not cleaned:
+        raise ValueError("La nota è vuota.")
+    if len(cleaned) > NOTE_MAX_LENGTH:
+        raise ValueError(
+            f"Nota troppo lunga: massimo {NOTE_MAX_LENGTH} caratteri "
+            f"(la tua ne ha {len(cleaned)}).")
+    return cleaned
+
+
+def _split_note_arg(args: list[str]) -> tuple[list[str], str | None]:
+    """Separa un eventuale 'nota <testo...>' in coda agli argomenti."""
+    lowered = [arg.lower() for arg in args]
+    if "nota" not in lowered:
+        return args, None
+    index = lowered.index("nota")
+    return args[:index], _validate_note(" ".join(args[index + 1:]))
 
 
 def search_options(origin, destination, departure_date, return_date=None,
@@ -119,7 +143,11 @@ def search_options(origin, destination, departure_date, return_date=None,
 
 
 async def monitora(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    args = context.args
+    try:
+        args, note = _split_note_arg(context.args or [])
+    except ValueError as error:
+        await update.message.reply_text(f"⚠️ {error}")
+        return
 
     if len(args) == 1 and FLIGHT_KEY_PATTERN.match(args[0].upper()):
         await _promuovi_volo(update, args[0].upper())
@@ -128,7 +156,7 @@ async def monitora(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if len(args) < 3:
         await update.message.reply_text(
             "Uso:\n"
-            "/monitora ORIGINE DESTINAZIONE GG-MM-AAAA [GG-MM-AAAA ritorno]\n"
+            "/monitora ORIGINE DESTINAZIONE GG-MM-AAAA [GG-MM-AAAA ritorno] [nota testo]\n"
             "oppure /monitora CHIAVE (per promuovere un volo già monitorato, es. /monitora PSACAG0491)"
         )
         return
@@ -170,6 +198,8 @@ async def monitora(update: Update, context: ContextTypes.DEFAULT_TYPE):
             existing.full_monitoring = True
             existing.telegram_topic_id = TOPIC_MANUAL
             existing.red_period_name = red_period.name if red_period else None
+            if note is not None:
+                existing.note = note
             session.commit()
             msg = (f"Monitoraggio riattivato ({existing.flight_key}): "
                    f"{origin} → {destination}, andata {departure:%d/%m/%Y}")
@@ -186,6 +216,7 @@ async def monitora(update: Update, context: ContextTypes.DEFAULT_TYPE):
             telegram_topic_id=TOPIC_MANUAL,
             red_period_name=red_period.name if red_period else None,
             full_monitoring=True,  # i monitoraggi manuali segnalano sempre anche i rincari
+            note=note,
         )
         session.add(new_search)
         session.flush()
@@ -199,6 +230,8 @@ async def monitora(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if return_date:
         msg += f", ritorno {return_date:%d/%m/%Y}"
     msg += "\nMonitora tutti gli orari disponibili in quelle date (nessun filtro orario, a differenza dei weekend automatici)."
+    if note:
+        msg += f"\n📝 {note}"
     if red_period:
         msg += f"\nRientra nel periodo rosso: {red_period.name}."
     await update.message.reply_text(msg)
@@ -326,6 +359,8 @@ async def elenco(update: Update, context: ContextTypes.DEFAULT_TYPE):
             line += f", ritorno {s.return_date:%d/%m/%Y}"
         if s.monitor_type == MonitorType.AUTO_WEEKEND:
             line += " (promosso)"
+        if getattr(s, "note", None):
+            line += f"\n  📝 {s.note}"
         lines.append(line)
         bottoni.append([
             InlineKeyboardButton(f"✏️ Modifica {s.flight_key}",
@@ -338,11 +373,17 @@ async def elenco(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cerca(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    args = context.args
+    args = context.args or []
+    if not args:
+        # Toccare /cerca nel menu "/" lo invia senza argomenti: parte
+        # la procedura guidata a pulsanti (Telegram non permette di
+        # pre-compilare il testo dal menu).
+        await _start_cerca_wizard(update, context)
+        return
     if len(args) < 3:
         await update.message.reply_text(
             "Uso: /cerca ORIGINE DESTINAZIONE GG-MM-AAAA [GG-MM-AAAA ritorno]\n"
-            "Mostra le opzioni di volo senza scali con il prezzo attuale, da scegliere con un bottone."
+            "Oppure /cerca senza argomenti per la procedura guidata."
         )
         return
 
@@ -361,7 +402,14 @@ async def cerca(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("Data di ritorno non valida, formato GG-MM-AAAA.")
             return
 
-    await update.message.reply_text("Cerco voli senza scali, un momento...")
+    await _execute_cerca(update.message.reply_text, origin, destination,
+                         departure, return_date)
+
+
+async def _execute_cerca(reply_text, origin, destination, departure,
+                         return_date, fascia=None):
+    """Ricerca /cerca condivisa tra forma testuale e guidata."""
+    await reply_text("Cerco voli senza scali, un momento...")
 
     correlation_id = new_id()
     try:
@@ -379,7 +427,7 @@ async def cerca(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "/cerca: errore tecnico dello scraper (%s -> %s, partenza %s, ritorno %s)",
             origin, destination, departure, return_date,
         )
-        await update.message.reply_text(
+        await reply_text(
             "Non sono riuscito a recuperare i voli in questo momento. Riprova più tardi."
         )
         return
@@ -390,7 +438,7 @@ async def cerca(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "/cerca rifiutato: il runner dello scraping e' chiuso (%s -> %s, partenza %s)",
             origin, destination, departure,
         )
-        await update.message.reply_text(
+        await reply_text(
             "Il servizio di ricerca non è momentaneamente disponibile. Riprova tra poco."
         )
         return
@@ -398,11 +446,24 @@ async def cerca(update: Update, context: ContextTypes.DEFAULT_TYPE):
         emit_exception("unexpected_manual_search_exception", e, stage="scrape",
                        operation="manual_search", correlation_id=correlation_id,
                        search_id=None, attempt=1)
-        await update.message.reply_text(f"Errore durante la ricerca: {e}")
+        await reply_text(f"Errore durante la ricerca: {e}")
         return
 
+    if fascia is not None:
+        earliest, latest = fascia
+        def _in_fascia(option):
+            try:
+                hour, minute = (int(part) for part in
+                                option.departure_time.split(":"))
+            except (ValueError, AttributeError):
+                return False
+            moment = hour * 60 + minute
+            return ((earliest is None or moment >= earliest)
+                    and (latest is None or moment <= latest))
+        opzioni = [o for o in opzioni if _in_fascia(o)]
+
     if not opzioni:
-        await update.message.reply_text(
+        await reply_text(
             "Nessun volo senza scali trovato per questa data (o il volo non è ancora "
             "disponibile). Puoi comunque usare /monitora per tenerla d'occhio senza "
             "vedere subito i prezzi."
@@ -426,7 +487,7 @@ async def cerca(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if return_date:
         data_testo += f" - {return_date:%d/%m/%Y}"
 
-    await update.message.reply_text(
+    await reply_text(
         f"Voli senza scali {tratta}, {data_testo} — scegline uno da monitorare:",
         reply_markup=InlineKeyboardMarkup(bottoni),
     )
@@ -536,6 +597,7 @@ MODIFICA_USAGE = (
     "/modifica CHIAVE GG-MM-AAAA senza-ritorno\n"
     "/modifica CHIAVE andata 06:00-12:00 ritorno 17:00-\n"
     "/modifica CHIAVE andata tutto (nessun limite orario)\n"
+    "/modifica CHIAVE nota testo libero (nota rimuovi la cancella)\n"
     "Date e fasce si possono combinare. Esempio:\n"
     "/modifica PSACAG0491 20-02-2027 22-02-2027 andata 06:00-12:00\n"
     "Cambiando le date parte una nuova baseline per gli alert: lo "
@@ -560,6 +622,8 @@ def _describe_search(search: MonitoredSearch) -> str:
         text += f", ritorno {search.return_date:%d/%m/%Y}"
     if search.monitor_type == MonitorType.AUTO_WEEKEND:
         text += " (promosso da automatico)"
+    if getattr(search, "note", None):
+        text += f"\n📝 {search.note}"
     return text
 
 
@@ -601,9 +665,21 @@ def _parse_modifica_args(tokens: list[str]) -> dict:
     dates: list[datetime] = []
     windows: dict[str, tuple] = {}
     clear_return = False
+    note = None
+    note_changed = False
     index = 0
     while index < len(tokens):
         token = tokens[index].strip().lower()
+        if token == "nota":
+            # La nota consuma tutto il resto: "nota rimuovi" la cancella.
+            rest = " ".join(tokens[index + 1:]).strip()
+            if rest.lower() in ("rimuovi", "cancella", "-"):
+                note = None
+            else:
+                note = _validate_note(rest)
+            note_changed = True
+            index = len(tokens)
+            continue
         if token in ("senza-ritorno", "senza_ritorno", "solo-andata"):
             if clear_return:
                 raise ValueError("Hai indicato due volte senza-ritorno.")
@@ -633,9 +709,11 @@ def _parse_modifica_args(tokens: list[str]) -> dict:
             "Non puoi indicare sia la data di ritorno sia senza-ritorno.")
     if len(dates) == 2 and dates[1] < dates[0]:
         raise ValueError("La data di ritorno è prima dell'andata.")
-    if not dates and not clear_return and not windows:
+    if not dates and not clear_return and not windows and not note_changed:
         raise ValueError("Nessuna modifica indicata.")
-    return {"dates": dates, "windows": windows, "clear_return": clear_return}
+    return {"dates": dates, "windows": windows,
+            "clear_return": clear_return,
+            "note": note, "note_changed": note_changed}
 
 
 def _apply_window(search: MonitoredSearch, leg: str, window: tuple) -> None:
@@ -698,9 +776,12 @@ def _modify_search(session, search: MonitoredSearch, changes: dict,
         red_period = _find_red_period(new_departure)
         search.red_period_name = red_period.name if red_period else None
         search.alert_baseline_reset_at = now
+    if changes.get("note_changed"):
+        search.note = changes.get("note")
     session.flush()
     return {"dates_changed": dates_changed,
-            "windows_changed": bool(changes["windows"])}
+            "windows_changed": bool(changes["windows"]),
+            "note_changed": bool(changes.get("note_changed"))}
 
 
 def _confirmation_keyboard(search_id: int) -> InlineKeyboardMarkup:
@@ -769,6 +850,9 @@ async def modifica(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Questo comando è disponibile solo nel gruppo configurato del bot.")
         return
     args = context.args or []
+    if not args:
+        await _start_modifica_wizard(update, context)
+        return
     if len(args) < 2 or not FLIGHT_KEY_PATTERN.match(args[0].upper()):
         await update.message.reply_text(MODIFICA_USAGE)
         return
@@ -867,10 +951,14 @@ async def gestisci_pulsanti_elenco(update: Update,
             return
 
         if action == "mod":
+            state = _wizard_start(context, "modifica",
+                                  search_id=search.id)
+            state["step"] = "modmenu"
             await query.answer()
             if query.message is not None:
                 await query.message.reply_text(
-                    f"✏️ {_describe_search(search)}\n\n{MODIFICA_USAGE}")
+                    f"✏️ {_describe_search(search)}\n\nCosa vuoi cambiare?",
+                    reply_markup=_modifica_menu_keyboard(search.id))
             return
         if action == "del":
             await query.answer()
@@ -904,6 +992,547 @@ async def gestisci_pulsanti_elenco(update: Update,
     except Exception:
         logger.warning("Edit conferma elimina fallito", exc_info=True)
 
+
+
+# ---------------------------------------------------------------------------
+# Procedure guidate a pulsanti (/cerca e /modifica senza argomenti).
+#
+# Toccare un comando nel menu "/" di Telegram lo invia subito, senza
+# possibilità di pre-compilare il testo: la guidata a pulsanti inline
+# è la soluzione. Stato in context.user_data (per utente), con scadenza:
+# pulsanti vecchi o di un'altra sessione non agiscono (controllo step).
+# ---------------------------------------------------------------------------
+
+import calendar as _calendar
+from datetime import date as _date, timedelta as _timedelta
+
+_WIZARD_TIMEOUT = _timedelta(minutes=15)
+_MONTH_NAMES = ("gennaio", "febbraio", "marzo", "aprile", "maggio",
+                "giugno", "luglio", "agosto", "settembre", "ottobre",
+                "novembre", "dicembre")
+_FASCIA_PRESETS = (
+    ("tutto", "Tutto il giorno", None),
+    ("mattina", "Mattina 06:00-12:00", (360, 720)),
+    ("pomeriggio", "Pomeriggio 12:00-18:00", (720, 1080)),
+    ("sera", "Sera 18:00-23:59", (1080, 1439)),
+)
+_FREQUENT_AIRPORTS = (("PSA", "Pisa (PSA)"), ("CAG", "Cagliari (CAG)"))
+
+
+def _wizard_state(context) -> dict | None:
+    state = context.user_data.get("wizard")
+    if state is None:
+        return None
+    if datetime.now() - state["started_at"] > _WIZARD_TIMEOUT:
+        context.user_data.pop("wizard", None)
+        return None
+    return state
+
+
+def _wizard_start(context, kind: str, **extra) -> dict:
+    state = {"kind": kind, "step": None, "started_at": datetime.now(),
+             **extra}
+    context.user_data["wizard"] = state
+    return state
+
+
+def _wizard_clear(context) -> None:
+    context.user_data.pop("wizard", None)
+
+
+def _cancel_button() -> list:
+    return [InlineKeyboardButton("↩️ Annulla", callback_data="wiz|cancel")]
+
+
+def _calendar_keyboard(year: int, month: int, min_date: _date,
+                       step: str) -> InlineKeyboardMarkup:
+    """Calendario inline: giorni passati non selezionabili, nav mesi."""
+    rows = [[InlineKeyboardButton(
+        f"{_MONTH_NAMES[month - 1]} {year}", callback_data="wiz|noop")]]
+    rows.append([InlineKeyboardButton(day, callback_data="wiz|noop")
+                 for day in ("Lu", "Ma", "Me", "Gi", "Ve", "Sa", "Do")])
+    for week in _calendar.monthcalendar(year, month):
+        row = []
+        for day in week:
+            if day == 0:
+                row.append(InlineKeyboardButton(" ", callback_data="wiz|noop"))
+                continue
+            current = _date(year, month, day)
+            if current < min_date:
+                row.append(InlineKeyboardButton(
+                    "·", callback_data="wiz|noop"))
+            else:
+                row.append(InlineKeyboardButton(
+                    str(day),
+                    callback_data=f"wiz|cal|{step}|{current.isoformat()}"))
+        rows.append(row)
+    prev_year, prev_month = (year - 1, 12) if month == 1 else (year, month - 1)
+    next_year, next_month = (year + 1, 1) if month == 12 else (year, month + 1)
+    nav = []
+    if (prev_year, prev_month) >= (min_date.year, min_date.month):
+        nav.append(InlineKeyboardButton(
+            "◀", callback_data=f"wiz|nav|{step}|{prev_year}-{prev_month:02d}"))
+    nav.append(InlineKeyboardButton(
+        "▶", callback_data=f"wiz|nav|{step}|{next_year}-{next_month:02d}"))
+    rows.append(nav)
+    if step in ("ret", "modret"):
+        rows.append([InlineKeyboardButton(
+            "Solo andata", callback_data="wiz|oneway")])
+    rows.append(_cancel_button())
+    return InlineKeyboardMarkup(rows)
+
+
+def _airport_keyboard(step: str, exclude: str | None = None):
+    rows = [[InlineKeyboardButton(label, callback_data=f"wiz|{step}|{code}")]
+            for code, label in _FREQUENT_AIRPORTS if code != exclude]
+    rows.append([InlineKeyboardButton(
+        "Altro aeroporto (scrivi il codice IATA)",
+        callback_data=f"wiz|altro|{step}")])
+    rows.append(_cancel_button())
+    return InlineKeyboardMarkup(rows)
+
+
+def _fascia_keyboard(step: str) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(label, callback_data=f"wiz|fascia|{step}|{code}")]
+            for code, label, _window in _FASCIA_PRESETS]
+    rows.append(_cancel_button())
+    return InlineKeyboardMarkup(rows)
+
+
+def _fascia_by_code(code: str):
+    for preset_code, label, window in _FASCIA_PRESETS:
+        if preset_code == code:
+            return label, window
+    return None, None
+
+
+async def _start_cerca_wizard(update, context):
+    chat = update.effective_chat
+    if chat is None or chat.id != TELEGRAM_CHAT_ID:
+        await update.message.reply_text(
+            "Questo comando è disponibile solo nel gruppo configurato del bot.")
+        return
+    state = _wizard_start(context, "cerca")
+    state["step"] = "origin"
+    await update.message.reply_text(
+        "🔎 Ricerca guidata — da dove parti?",
+        reply_markup=_airport_keyboard("origin"))
+
+
+async def _start_modifica_wizard(update, context):
+    chat = update.effective_chat
+    if chat is None or chat.id != TELEGRAM_CHAT_ID:
+        await update.message.reply_text(
+            "Questo comando è disponibile solo nel gruppo configurato del bot.")
+        return
+    session = SessionLocal()
+    try:
+        searches = session.query(MonitoredSearch).filter_by(
+            monitor_type=MonitorType.MANUAL, active=True).all()
+        searches += session.query(MonitoredSearch).filter_by(
+            monitor_type=MonitorType.AUTO_WEEKEND, full_monitoring=True,
+            active=True).all()
+        described = [(s.id, _describe_search(s).split("\n")[0])
+                     for s in searches]
+    finally:
+        session.close()
+    if not described:
+        await update.message.reply_text(
+            "Nessun monitoraggio manuale o promosso attivo da modificare.")
+        return
+    state = _wizard_start(context, "modifica")
+    state["step"] = "modsel"
+    rows = [[InlineKeyboardButton(label, callback_data=f"wiz|modsel|{sid}")]
+            for sid, label in described]
+    rows.append(_cancel_button())
+    await update.message.reply_text(
+        "✏️ Modifica guidata — quale monitoraggio?",
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+def _modifica_menu_keyboard(search_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📅 Cambia date",
+                              callback_data=f"wiz|modmenu|date|{search_id}")],
+        [InlineKeyboardButton("🕐 Fascia andata",
+                              callback_data=f"wiz|modmenu|fascia_andata|{search_id}"),
+         InlineKeyboardButton("🕐 Fascia ritorno",
+                              callback_data=f"wiz|modmenu|fascia_ritorno|{search_id}")],
+        [InlineKeyboardButton("📝 Nota",
+                              callback_data=f"wiz|modmenu|nota|{search_id}"),
+         InlineKeyboardButton("🗑 Rimuovi nota",
+                              callback_data=f"wiz|modmenu|nota_rimuovi|{search_id}")],
+        _cancel_button(),
+    ])
+
+
+async def _wizard_edit(query, text, keyboard=None):
+    try:
+        await query.edit_message_text(text, reply_markup=keyboard)
+    except Exception:
+        logger.warning("Edit messaggio guidata fallito", exc_info=True)
+        if query.message is not None:
+            await query.message.reply_text(text, reply_markup=keyboard)
+
+
+async def _wizard_apply_modifica(query, context, state, changes):
+    """Applica una modifica guidata e chiude la sessione."""
+    session = SessionLocal()
+    try:
+        search = session.query(MonitoredSearch).filter_by(
+            id=state["search_id"]).first()
+        if search is None or not search.active or not _is_manageable(search):
+            _wizard_clear(context)
+            await query.answer(
+                "Monitoraggio non più modificabile.", show_alert=True)
+            return
+        try:
+            summary = _modify_search(session, search, changes)
+        except ValueError as error:
+            session.rollback()
+            await query.answer(str(error), show_alert=True)
+            return
+        session.commit()
+        text = f"✅ Modificato: {_describe_search(search)}"
+        if summary["dates_changed"]:
+            text += ("\nNuova baseline per gli alert dalle nuove date; "
+                     "storico precedente conservato per le statistiche.")
+    finally:
+        session.close()
+    _wizard_clear(context)
+    await query.answer("Modifica applicata ✅")
+    await _wizard_edit(query, text)
+
+
+async def gestisci_guidata(update: Update,
+                           context: ContextTypes.DEFAULT_TYPE):
+    """Callback delle procedure guidate /cerca e /modifica."""
+    query = update.callback_query
+    chat = update.effective_chat
+    if chat is None or chat.id != TELEGRAM_CHAT_ID:
+        await query.answer(
+            "Disponibile solo nel gruppo configurato del bot.",
+            show_alert=True)
+        return
+    parts = (query.data or "").split("|")
+    action = parts[1] if len(parts) > 1 else ""
+    if action == "noop":
+        await query.answer()
+        return
+    state = _wizard_state(context)
+    if action == "cancel":
+        _wizard_clear(context)
+        await query.answer("Procedura annullata.")
+        await _wizard_edit(query, "↩️ Procedura annullata.")
+        return
+    if state is None:
+        await query.answer(
+            "Sessione guidata scaduta: riparti con /cerca o /modifica.",
+            show_alert=True)
+        return
+
+    today = _date.today()
+
+    # --- /cerca guidata -------------------------------------------------
+    if state["kind"] == "cerca":
+        if action in ("origin", "dest") and state["step"] == action:
+            code = parts[2]
+            state[action] = code
+            if action == "origin":
+                state["step"] = "dest"
+                await query.answer()
+                await _wizard_edit(
+                    query, f"🔎 Da {code} — dove vai?",
+                    _airport_keyboard("dest", exclude=code))
+            else:
+                state["step"] = "dep"
+                await query.answer()
+                await _wizard_edit(
+                    query,
+                    f"🔎 {state['origin']} → {code} — data di andata?",
+                    _calendar_keyboard(today.year, today.month, today,
+                                       "dep"))
+            return
+        if action == "altro" and state["step"] == parts[2]:
+            state["step"] = f"{parts[2]}_text"
+            await query.answer()
+            await _wizard_edit(
+                query,
+                "Scrivi il codice IATA dell'aeroporto (3 lettere, es. FCO):")
+            return
+        if action == "nav" and state["step"] == parts[2]:
+            year, month = (int(x) for x in parts[3].split("-"))
+            min_date = (state.get("dep_date") or today) \
+                if parts[2] == "ret" else today
+            await query.answer()
+            label = "data di andata" if parts[2] == "dep" else "data di ritorno"
+            await _wizard_edit(
+                query,
+                f"🔎 {state['origin']} → {state['dest']} — {label}?",
+                _calendar_keyboard(year, month, min_date, parts[2]))
+            return
+        if action == "cal" and state["step"] == parts[2]:
+            chosen = _date.fromisoformat(parts[3])
+            if parts[2] == "dep":
+                if chosen < today:
+                    await query.answer("Data passata.", show_alert=True)
+                    return
+                state["dep_date"] = chosen
+                state["step"] = "ret"
+                await query.answer()
+                await _wizard_edit(
+                    query,
+                    f"🔎 Andata {chosen:%d/%m/%Y} — data di ritorno?",
+                    _calendar_keyboard(chosen.year, chosen.month, chosen,
+                                       "ret"))
+            else:
+                if chosen < state["dep_date"]:
+                    await query.answer(
+                        "Il ritorno non può essere prima dell'andata.",
+                        show_alert=True)
+                    return
+                state["ret_date"] = chosen
+                state["step"] = "fascia"
+                await query.answer()
+                await _wizard_edit(
+                    query, "🔎 Fascia oraria di partenza preferita?",
+                    _fascia_keyboard("cerca"))
+            return
+        if action == "oneway" and state["step"] == "ret":
+            state["ret_date"] = None
+            state["step"] = "fascia"
+            await query.answer()
+            await _wizard_edit(
+                query, "🔎 Fascia oraria di partenza preferita?",
+                _fascia_keyboard("cerca"))
+            return
+        if action == "fascia" and state["step"] == "fascia" \
+                and parts[2] == "cerca":
+            label, window = _fascia_by_code(parts[3])
+            state["fascia_label"], state["fascia"] = label, window
+            state["step"] = "confirm"
+            dep, ret = state["dep_date"], state.get("ret_date")
+            text = (f"🔎 Riepilogo ricerca\n"
+                    f"{state['origin']} → {state['dest']}\n"
+                    f"Andata: {dep:%d/%m/%Y}\n"
+                    f"Ritorno: {ret:%d/%m/%Y}\n" if ret else
+                    f"🔎 Riepilogo ricerca\n"
+                    f"{state['origin']} → {state['dest']}\n"
+                    f"Andata: {dep:%d/%m/%Y} (solo andata)\n")
+            text += f"Fascia partenza: {label}\n\nConfermi la ricerca?"
+            await query.answer()
+            await _wizard_edit(query, text, InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔎 Cerca",
+                                      callback_data="wiz|confirm")],
+                _cancel_button(),
+            ]))
+            return
+        if action == "confirm" and state["step"] == "confirm":
+            origin, dest = state["origin"], state["dest"]
+            dep = datetime(state["dep_date"].year, state["dep_date"].month,
+                           state["dep_date"].day)
+            ret = state.get("ret_date")
+            ret_dt = (datetime(ret.year, ret.month, ret.day)
+                      if ret else None)
+            fascia = state.get("fascia")
+            _wizard_clear(context)  # doppi tocchi: sessione chiusa subito
+            await query.answer("Ricerca avviata 🔎")
+            await _wizard_edit(
+                query,
+                f"🔎 Ricerca {origin} → {dest} {dep:%d/%m/%Y} avviata.")
+            if query.message is not None:
+                await _execute_cerca(query.message.reply_text, origin,
+                                     dest, dep, ret_dt, fascia=fascia)
+            return
+
+    # --- /modifica guidata ----------------------------------------------
+    if state["kind"] == "modifica":
+        if action == "modsel" and state["step"] == "modsel":
+            search_id = int(parts[2])
+            session = SessionLocal()
+            try:
+                search = session.query(MonitoredSearch).filter_by(
+                    id=search_id).first()
+                described = (_describe_search(search)
+                             if search is not None else None)
+                manageable = (search is not None and search.active
+                              and _is_manageable(search))
+            finally:
+                session.close()
+            if not manageable:
+                await query.answer(
+                    "Monitoraggio non più modificabile.", show_alert=True)
+                return
+            state["search_id"] = search_id
+            state["step"] = "modmenu"
+            await query.answer()
+            await _wizard_edit(
+                query, f"✏️ {described}\n\nCosa vuoi cambiare?",
+                _modifica_menu_keyboard(search_id))
+            return
+        if action == "modmenu" and state["step"] == "modmenu":
+            choice, search_id = parts[2], int(parts[3])
+            if search_id != state.get("search_id"):
+                await query.answer("Pulsante vecchio.", show_alert=True)
+                return
+            if choice == "date":
+                state["step"] = "moddep"
+                await query.answer()
+                await _wizard_edit(
+                    query, "📅 Nuova data di andata?",
+                    _calendar_keyboard(today.year, today.month, today,
+                                       "moddep"))
+                return
+            if choice in ("fascia_andata", "fascia_ritorno"):
+                state["step"] = choice
+                await query.answer()
+                leg = "andata" if choice == "fascia_andata" else "ritorno"
+                await _wizard_edit(
+                    query, f"🕐 Nuova fascia {leg}?",
+                    _fascia_keyboard(choice))
+                return
+            if choice == "nota":
+                state["step"] = "nota_text"
+                await query.answer()
+                await _wizard_edit(
+                    query,
+                    f"Scrivi la nota (massimo {NOTE_MAX_LENGTH} caratteri):")
+                return
+            if choice == "nota_rimuovi":
+                await _wizard_apply_modifica(query, context, state, {
+                    "dates": [], "windows": {}, "clear_return": False,
+                    "note": None, "note_changed": True})
+                return
+        if action == "nav" and state["step"] == parts[2] \
+                and parts[2] in ("moddep", "modret"):
+            year, month = (int(x) for x in parts[3].split("-"))
+            min_date = (state.get("mod_dep_date") or today) \
+                if parts[2] == "modret" else today
+            await query.answer()
+            label = "andata" if parts[2] == "moddep" else "ritorno"
+            await _wizard_edit(
+                query, f"📅 Nuova data di {label}?",
+                _calendar_keyboard(year, month, min_date, parts[2]))
+            return
+        if action == "cal" and state["step"] == parts[2] \
+                and parts[2] in ("moddep", "modret"):
+            chosen = _date.fromisoformat(parts[3])
+            if parts[2] == "moddep":
+                if chosen < today:
+                    await query.answer("Data passata.", show_alert=True)
+                    return
+                state["mod_dep_date"] = chosen
+                state["step"] = "modret"
+                await query.answer()
+                await _wizard_edit(
+                    query,
+                    f"📅 Andata {chosen:%d/%m/%Y} — nuova data di ritorno?",
+                    _calendar_keyboard(chosen.year, chosen.month, chosen,
+                                       "modret"))
+                return
+            if chosen < state["mod_dep_date"]:
+                await query.answer(
+                    "Il ritorno non può essere prima dell'andata.",
+                    show_alert=True)
+                return
+            dep = state["mod_dep_date"]
+            await _wizard_apply_modifica(query, context, state, {
+                "dates": [datetime(dep.year, dep.month, dep.day),
+                          datetime(chosen.year, chosen.month, chosen.day)],
+                "windows": {}, "clear_return": False,
+                "note": None, "note_changed": False})
+            return
+        if action == "oneway" and state["step"] == "modret":
+            dep = state["mod_dep_date"]
+            await _wizard_apply_modifica(query, context, state, {
+                "dates": [datetime(dep.year, dep.month, dep.day)],
+                "windows": {}, "clear_return": True,
+                "note": None, "note_changed": False})
+            return
+        if action == "fascia" and state["step"] == parts[2] \
+                and parts[2] in ("fascia_andata", "fascia_ritorno"):
+            _label, window = _fascia_by_code(parts[3])
+            leg = "andata" if parts[2] == "fascia_andata" else "ritorno"
+            await _wizard_apply_modifica(query, context, state, {
+                "dates": [], "windows": {leg: window or (None, None)},
+                "clear_return": False,
+                "note": None, "note_changed": False})
+            return
+
+    await query.answer(
+        "Pulsante vecchio o passo già completato: usa l'ultimo messaggio "
+        "della procedura.", show_alert=True)
+
+
+async def gestisci_testo_guidato(update: Update,
+                                 context: ContextTypes.DEFAULT_TYPE):
+    """Testo libero durante una guidata (codice IATA, nota).
+
+    Fuori da una sessione guidata in attesa di testo, ignora tutto:
+    gli altri handler e i messaggi normali non sono toccati.
+    """
+    state = _wizard_state(context)
+    if state is None or update.message is None:
+        return
+    chat = update.effective_chat
+    if chat is None or chat.id != TELEGRAM_CHAT_ID:
+        return
+    step = state.get("step")
+    text = (update.message.text or "").strip()
+    today = _date.today()
+
+    if step in ("origin_text", "dest_text"):
+        code = text.upper()
+        if len(code) != 3 or not code.isalpha():
+            await update.message.reply_text(
+                "Codice IATA non valido: servono 3 lettere, es. FCO. "
+                "Riprova o annulla con /cerca.")
+            return
+        field = "origin" if step == "origin_text" else "dest"
+        if field == "dest" and code == state.get("origin"):
+            await update.message.reply_text(
+                "Origine e destinazione coincidono: scrivi un altro codice.")
+            return
+        state[field] = code
+        if field == "origin":
+            state["step"] = "dest"
+            await update.message.reply_text(
+                f"🔎 Da {code} — dove vai?",
+                reply_markup=_airport_keyboard("dest", exclude=code))
+        else:
+            state["step"] = "dep"
+            await update.message.reply_text(
+                f"🔎 {state['origin']} → {code} — data di andata?",
+                reply_markup=_calendar_keyboard(
+                    today.year, today.month, today, "dep"))
+        return
+
+    if step == "nota_text":
+        try:
+            note = _validate_note(text)
+        except ValueError as error:
+            await update.message.reply_text(f"⚠️ {error} Riprova.")
+            return
+        session = SessionLocal()
+        try:
+            search = session.query(MonitoredSearch).filter_by(
+                id=state["search_id"]).first()
+            if search is None or not search.active \
+                    or not _is_manageable(search):
+                _wizard_clear(context)
+                await update.message.reply_text(
+                    "Monitoraggio non più modificabile.")
+                return
+            _modify_search(session, search, {
+                "dates": [], "windows": {}, "clear_return": False,
+                "note": note, "note_changed": True})
+            session.commit()
+            described = _describe_search(search)
+        finally:
+            session.close()
+        _wizard_clear(context)
+        await update.message.reply_text(f"✅ Nota salvata: {described}")
+        return
 
 
 AUTOMATICHE_USAGE = (
@@ -1241,10 +1870,10 @@ async def statistiche(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # coincidano e che la registrazione le copra tutte.
 BOT_COMMANDS = (
     ("monitora", "Nuovo monitoraggio manuale, o /monitora CHIAVE per promuoverne uno"),
-    ("cerca", "Cerca voli senza scali con prezzo attuale e scegline uno da monitorare"),
+    ("cerca", "Cerca voli: senza argomenti procedura guidata a pulsanti"),
     ("elenco", "Elenca i monitoraggi manuali/promossi attivi"),
     ("elimina", "Elimina un monitoraggio manuale o promosso: /elimina CHIAVE"),
-    ("modifica", "Modifica date/fasce di un monitoraggio: /modifica CHIAVE ..."),
+    ("modifica", "Modifica monitoraggio: senza argomenti guidata a pulsanti"),
     ("automatiche", "Mostra/modifica giorni e fasce delle tratte automatiche"),
     ("soglie", "Mostra/modifica soglie alert e prezzo obiettivo"),
     ("statistiche", "Statistiche storiche: minimo, media, mesi più economici/cari"),
@@ -1282,6 +1911,12 @@ def build_application() -> Application:
     application.add_handler(CallbackQueryHandler(gestisci_promozione, pattern=r"^promote\|"))
     application.add_handler(CallbackQueryHandler(
         gestisci_pulsanti_elenco, pattern=r"^(mod|del|delok|delno)\|"))
+    application.add_handler(CallbackQueryHandler(
+        gestisci_guidata, pattern=r"^wiz\|"))
+    # Testo libero solo per le guidate in attesa (IATA/nota): fuori
+    # sessione il handler ignora tutto.
+    application.add_handler(MessageHandler(
+        filters.TEXT & ~filters.COMMAND, gestisci_testo_guidato))
 
     # post_init resta agganciato per run_polling/run_webhook, ma la
     # sequenza manuale di main.py lo chiama esplicitamente (vedi

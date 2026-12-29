@@ -99,7 +99,7 @@ def make_update(args=None, chat_id=1):
     update = SimpleNamespace(
         message=message,
         effective_chat=SimpleNamespace(id=chat_id))
-    context = SimpleNamespace(args=args or [])
+    context = SimpleNamespace(args=args or [], user_data={})
     return update, context
 
 
@@ -111,7 +111,7 @@ def make_callback(data, chat_id=1):
     update = SimpleNamespace(
         callback_query=query,
         effective_chat=SimpleNamespace(id=chat_id))
-    return update, SimpleNamespace(args=[]), query
+    return update, SimpleNamespace(args=[], user_data={}), query
 
 
 def reply_text(update):
@@ -222,12 +222,14 @@ def test_elenco_has_buttons_per_search(bot_session):
     assert "(promosso)" in reply_text(update)
 
 
-def test_modifica_button_sends_usage(bot_session):
+def test_modifica_button_opens_guided_menu(bot_session):
     search = make_search(bot_session)
     update, context, query = make_callback(f"mod|{search.id}")
+    context.user_data = {}
     asyncio.run(bot.gestisci_pulsanti_elenco(update, context))
     sent = query.message.reply_text.await_args.args[0]
-    assert "/modifica" in sent and search.flight_key in sent
+    assert "Cosa vuoi cambiare" in sent and search.flight_key in sent
+    assert context.user_data["wizard"]["search_id"] == search.id
 
 
 # ---------------------------------------------------------------- modifica
@@ -266,7 +268,8 @@ def test_modify_window_only_keeps_baseline(session):
     changes = bot._parse_modifica_args(["andata", "06:00-12:00"])
     summary = bot._modify_search(session, search, changes, now=BASE_TIME)
     session.commit()
-    assert summary == {"dates_changed": False, "windows_changed": True}
+    assert summary == {"dates_changed": False, "windows_changed": True,
+                       "note_changed": False}
     assert search.alert_baseline_reset_at is None  # continuità
     assert search.earliest_departure_minute == 360
     assert search.latest_departure_minute == 720
@@ -424,3 +427,173 @@ def test_init_db_adds_baseline_column_idempotent(tmp_path, monkeypatch):
         "monitored_search")}
     assert "alert_baseline_reset_at" in columns
     engine.dispose()
+
+
+# ---------------------------------------------------------------- nota
+
+def test_note_set_modify_remove_and_shown(session):
+    search = make_search(session)
+    changes = bot._parse_modifica_args(["nota", "weekend", "con", "lei"])
+    bot._modify_search(session, search, changes)
+    session.commit()
+    assert search.note == "weekend con lei"
+    assert "📝 weekend con lei" in bot._describe_search(search)
+    changes = bot._parse_modifica_args(["nota", "rimuovi"])
+    bot._modify_search(session, search, changes)
+    session.commit()
+    assert search.note is None
+    with pytest.raises(ValueError):
+        bot._parse_modifica_args(["nota", "x" * 200])
+
+
+def test_note_at_creation_and_in_alert(bot_session):
+    update, context = make_update(
+        ["PSA", "CAG", "06-02-2027", "07-02-2027", "nota", "per", "lei"])
+    asyncio.run(bot.monitora(update, context))
+    search = bot_session.query(MonitoredSearch).one()
+    assert search.note == "per lei"
+    assert "📝 per lei" in reply_text(update)
+    snap = add_snapshot(bot_session, search, "ryanair", 40.0, BASE_TIME)
+    bot_mock = run_alert(bot_session, search, snap)
+    assert "📝 per lei" in bot_mock.send_message.await_args.kwargs["text"]
+
+
+def test_init_db_adds_note_column(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path / 'legacy2.db'}")
+    with engine.begin() as connection:
+        connection.execute(text(
+            "CREATE TABLE monitored_search (id INTEGER PRIMARY KEY)"))
+    monkeypatch.setattr(db, "engine", engine)
+    db.init_db()
+    columns = {c["name"] for c in inspect(engine).get_columns(
+        "monitored_search")}
+    assert "note" in columns and "alert_baseline_reset_at" in columns
+    engine.dispose()
+
+
+# ---------------------------------------------------------------- guidate
+
+def wizard_context():
+    return SimpleNamespace(args=[], user_data={})
+
+
+def test_cerca_wizard_full_flow(bot_session, monkeypatch):
+    executed = {}
+
+    async def fake_execute(reply_text, origin, dest, dep, ret, fascia=None):
+        executed.update(origin=origin, dest=dest, dep=dep, ret=ret,
+                        fascia=fascia)
+
+    monkeypatch.setattr(bot, "_execute_cerca", fake_execute)
+    context = wizard_context()
+    update, _ = make_update([])
+    asyncio.run(bot.cerca(update, context))
+    assert context.user_data["wizard"]["step"] == "origin"
+
+    future = datetime.now() + timedelta(days=30)
+    dep = future.date()
+    ret = dep + timedelta(days=2)
+    for data in (f"wiz|origin|PSA", f"wiz|dest|CAG",
+                 f"wiz|cal|dep|{dep.isoformat()}",
+                 f"wiz|cal|ret|{ret.isoformat()}",
+                 "wiz|fascia|cerca|mattina", "wiz|confirm"):
+        update, _ctx, query = make_callback(data)
+        asyncio.run(bot.gestisci_guidata(update, context))
+    assert executed["origin"] == "PSA" and executed["dest"] == "CAG"
+    assert executed["dep"].date() == dep
+    assert executed["ret"].date() == ret
+    assert executed["fascia"] == (360, 720)
+    assert "wizard" not in context.user_data
+    # Doppio tocco su conferma: sessione chiusa, nessuna riesecuzione.
+    executed.clear()
+    update, _ctx, query = make_callback("wiz|confirm")
+    asyncio.run(bot.gestisci_guidata(update, context))
+    assert executed == {}
+    assert "scaduta" in query.answer.await_args.args[0]
+
+
+def test_cerca_wizard_text_iata_and_oneway(bot_session, monkeypatch):
+    executed = {}
+
+    async def fake_execute(reply_text, origin, dest, dep, ret, fascia=None):
+        executed.update(origin=origin, dest=dest, ret=ret)
+
+    monkeypatch.setattr(bot, "_execute_cerca", fake_execute)
+    context = wizard_context()
+    update, _ = make_update([])
+    asyncio.run(bot.cerca(update, context))
+    update, _ctx, _q = make_callback("wiz|altro|origin")
+    asyncio.run(bot.gestisci_guidata(update, context))
+    text_update = SimpleNamespace(
+        message=SimpleNamespace(text="fco", reply_text=AsyncMock()),
+        effective_chat=SimpleNamespace(id=1))
+    asyncio.run(bot.gestisci_testo_guidato(text_update, context))
+    assert context.user_data["wizard"]["origin"] == "FCO"
+    future = (datetime.now() + timedelta(days=10)).date()
+    for data in ("wiz|dest|CAG", f"wiz|cal|dep|{future.isoformat()}",
+                 "wiz|oneway", "wiz|fascia|cerca|tutto", "wiz|confirm"):
+        update, _ctx, query = make_callback(data)
+        asyncio.run(bot.gestisci_guidata(update, context))
+    assert executed == {"origin": "FCO", "dest": "CAG", "ret": None}
+
+
+def test_wizard_cancel_expired_and_wrong_chat(bot_session):
+    context = wizard_context()
+    update, _ = make_update([])
+    asyncio.run(bot.cerca(update, context))
+    update, _ctx, query = make_callback("wiz|origin|PSA", chat_id=999)
+    asyncio.run(bot.gestisci_guidata(update, context))
+    assert context.user_data["wizard"]["step"] == "origin"
+    update, _ctx, query = make_callback("wiz|cancel")
+    asyncio.run(bot.gestisci_guidata(update, context))
+    assert "wizard" not in context.user_data
+    # Sessione scaduta.
+    state = bot._wizard_start(context, "cerca")
+    state["step"] = "origin"
+    state["started_at"] = datetime.now() - timedelta(minutes=30)
+    update, _ctx, query = make_callback("wiz|origin|PSA")
+    asyncio.run(bot.gestisci_guidata(update, context))
+    assert "scaduta" in query.answer.await_args.args[0]
+
+
+def test_calendar_past_days_not_selectable():
+    from datetime import date
+    keyboard = bot._calendar_keyboard(2027, 2, date(2027, 2, 10), "dep")
+    callbacks = [b.callback_data for row in keyboard.inline_keyboard
+                 for b in row]
+    assert "wiz|cal|dep|2027-02-09" not in callbacks
+    assert "wiz|cal|dep|2027-02-10" in callbacks
+    assert any(c.startswith("wiz|nav|dep|2027-03") for c in callbacks)
+
+
+def test_modifica_wizard_dates_and_note(bot_session):
+    search = make_search(bot_session)
+    context = wizard_context()
+    update, _ = make_update([])
+    asyncio.run(bot.modifica(update, context))
+    assert context.user_data["wizard"]["step"] == "modsel"
+    future = (datetime.now() + timedelta(days=40)).date()
+    ret = future + timedelta(days=3)
+    for data in (f"wiz|modsel|{search.id}",
+                 f"wiz|modmenu|date|{search.id}",
+                 f"wiz|cal|moddep|{future.isoformat()}",
+                 f"wiz|cal|modret|{ret.isoformat()}"):
+        update, _ctx, query = make_callback(data)
+        asyncio.run(bot.gestisci_guidata(update, context))
+    assert search.departure_date.date() == future
+    assert search.return_date.date() == ret
+    assert search.alert_baseline_reset_at is not None
+    assert "wizard" not in context.user_data
+
+    # Nota via guidata.
+    update, _ = make_update([])
+    asyncio.run(bot.modifica(update, context))
+    for data in (f"wiz|modsel|{search.id}",
+                 f"wiz|modmenu|nota|{search.id}"):
+        update, _ctx, query = make_callback(data)
+        asyncio.run(bot.gestisci_guidata(update, context))
+    text_update = SimpleNamespace(
+        message=SimpleNamespace(text="anniversario", reply_text=AsyncMock()),
+        effective_chat=SimpleNamespace(id=1))
+    asyncio.run(bot.gestisci_testo_guidato(text_update, context))
+    assert search.note == "anniversario"
