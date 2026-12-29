@@ -387,6 +387,11 @@ def _search_fingerprint(search: MonitoredSearch) -> tuple:
         "earliest_departure_minute", "latest_departure_minute",
         "earliest_return_minute", "latest_return_minute",
         "alert_baseline_reset_at",
+        # Promozione/de-promozione e revisione ciclo di vita: un
+        # risultato partito prima di elimina/de-promozione/riattiva
+        # va scartato anche se la configurazione torna identica
+        # (review CodeRabbit PR #21).
+        "full_monitoring", "lifecycle_revision",
     )
     return tuple(getattr(search, field, None) for field in fields)
 
@@ -477,6 +482,12 @@ async def _store_result(session, bot: Bot, search: MonitoredSearch, result,
             search.departure_date.date() - datetime.now().date()).days,
         departure_time=result.departure_time,
         return_time=result.return_time,
+        # Metadati immutabili: statistiche/baseline/calibrazione
+        # attribuiscono lo snapshot a queste date/periodo anche se
+        # /modifica sposta poi il monitoraggio (Major PR #21).
+        search_departure_date=search.departure_date,
+        search_return_date=search.return_date,
+        search_red_period_name=getattr(search, "red_period_name", None),
     )
     session.add(snapshot)
     session.commit()

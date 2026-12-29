@@ -78,6 +78,19 @@ class MonitoredSearch(Base):
     # mostrata in /elenco e negli alert. Colonna additive idempotente
     # in db.init_db (2026-12-29).
     note = Column(String(200), nullable=True)
+    # Revisione del ciclo di vita (review CodeRabbit PR #21): cresce a
+    # ogni elimina/de-promozione/riattivazione/modifica/promozione.
+    # Sta nell'impronta dello scheduler (un risultato in volo prima
+    # dell'evento viene scartato anche se la configurazione torna
+    # identica, es. elimina+riattiva) e nella conferma di eliminazione
+    # (una conferma vecchia non elimina la configurazione nuova).
+    # NULL legacy = 0. Colonna additive idempotente in db.init_db.
+    lifecycle_revision = Column(Integer, nullable=True, default=0)
+    # Fascia esplicita scelta con /modifica su un promosso: la sync
+    # automatica non deve sovrascriverla con la fascia /automatiche
+    # (review CodeRabbit PR #21). Azzerata alla de-promozione.
+    # Colonna additive idempotente in db.init_db.
+    explicit_window_override = Column(Boolean, nullable=True, default=False)
 
     price_snapshots = relationship("PriceSnapshot", back_populates="search")
 
@@ -100,6 +113,18 @@ class PriceSnapshot(Base):
     departure_time = Column(String(5), nullable=True)  # es. "19:35", orario reale rilevato
     return_time = Column(String(5), nullable=True)      # es. "20:10", solo se andata+ritorno
     scraped_at = Column(DateTime, default=datetime.utcnow)
+    # Metadati immutabili della configurazione al momento della
+    # rilevazione (review CodeRabbit PR #21, Major): se /modifica
+    # sposta le date, gli snapshot vecchi restano attribuiti alle
+    # loro date/periodo rosso originali in statistiche, baseline e
+    # calibrazione, invece di essere rietichettati con le nuove.
+    # NULL = snapshot legacy precedente alle colonne: i consumatori
+    # ricadono sui valori correnti della ricerca (init_db li
+    # riempie dai valori correnti, corretti finche' /modifica non
+    # e' mai stato usato). Colonne additive idempotenti in db.
+    search_departure_date = Column(DateTime, nullable=True)
+    search_return_date = Column(DateTime, nullable=True)
+    search_red_period_name = Column(String(64), nullable=True)
 
     search = relationship("MonitoredSearch", back_populates="price_snapshots")
 
@@ -189,6 +214,17 @@ def build_flight_key(search: MonitoredSearch) -> str:
     if search.id is None:
         raise ValueError("build_flight_key richiede un MonitoredSearch già salvato (con id)")
     return f"{search.origin}{search.destination}{search.id:04d}"
+
+
+def lifecycle_revision_of(search: MonitoredSearch) -> int:
+    """Revisione ciclo di vita, 0 per le righe legacy senza colonna."""
+    return getattr(search, "lifecycle_revision", None) or 0
+
+
+def bump_lifecycle_revision(search: MonitoredSearch) -> int:
+    """Avanza la revisione: invalida risultati in volo e conferme."""
+    search.lifecycle_revision = lifecycle_revision_of(search) + 1
+    return search.lifecycle_revision
 
 
 class AutoRouteConfig(Base):

@@ -31,7 +31,7 @@ import db
 import scheduler
 from models import (
     Base, MonitoredSearch, MonitorType, PriceSnapshot,
-    SerpApiManualAttempt, build_flight_key,
+    SerpApiManualAttempt, build_flight_key, lifecycle_revision_of,
 )
 
 BASE_TIME = datetime(2026, 12, 29, 12, 0, 0)
@@ -163,7 +163,8 @@ def test_elimina_command_asks_confirmation(bot_session):
     keyboard = update.message.reply_text.await_args.kwargs["reply_markup"]
     callbacks = [b.callback_data for row in keyboard.inline_keyboard
                  for b in row]
-    assert callbacks == [f"delok|{search.id}", f"delno|{search.id}"]
+    assert callbacks == [f"delok|{search.id}|{lifecycle_revision_of(search)}",
+                         f"delno|{search.id}"]
     assert search.active is True  # niente eliminazione senza conferma
 
 
@@ -185,7 +186,8 @@ def test_callback_confirm_and_cancel(bot_session):
     asyncio.run(bot.gestisci_pulsanti_elenco(update, context))
     assert search.active is True
 
-    update, context, query = make_callback(f"delok|{search.id}")
+    update, context, query = make_callback(
+        f"delok|{search.id}|{lifecycle_revision_of(search)}")
     asyncio.run(bot.gestisci_pulsanti_elenco(update, context))
     assert search.active is False
     assert "eliminato" in query.edit_message_text.await_args.args[0]
@@ -597,3 +599,223 @@ def test_modifica_wizard_dates_and_note(bot_session):
         effective_chat=SimpleNamespace(id=1))
     asyncio.run(bot.gestisci_testo_guidato(text_update, context))
     assert search.note == "anniversario"
+
+
+# ------------------------------------------------- review CodeRabbit PR #21
+
+def test_stale_delete_confirmation_after_modify_rejected(bot_session):
+    search = make_search(bot_session)
+    stale_revision = lifecycle_revision_of(search)
+    changes = bot._parse_modifica_args(["20-02-2027", "22-02-2027"])
+    bot._modify_search(bot_session, search, changes)
+    bot_session.commit()
+    update, context, query = make_callback(
+        f"delok|{search.id}|{stale_revision}")
+    asyncio.run(bot.gestisci_pulsanti_elenco(update, context))
+    assert search.active is True  # conferma vecchia: niente eliminato
+    assert "cambiato dopo questa conferma" in query.answer.await_args.args[0]
+    # Conferma sulla revisione attuale: funziona.
+    update, context, query = make_callback(
+        f"delok|{search.id}|{lifecycle_revision_of(search)}")
+    asyncio.run(bot.gestisci_pulsanti_elenco(update, context))
+    assert search.active is False
+
+
+def test_reactivation_group_only_and_windows_cleared(bot_session):
+    search = make_search(bot_session)
+    search.earliest_departure_hour = 6
+    search.latest_departure_hour = 12
+    search.earliest_departure_minute = 360
+    search.latest_departure_minute = 720
+    bot._delete_search(bot_session, search)
+    bot_session.commit()
+
+    # Fuori dal gruppo configurato: la riattivazione non scrive nulla.
+    update, context = make_update(
+        ["PSA", "CAG", "06-02-2027", "07-02-2027"], chat_id=999)
+    asyncio.run(bot.monitora(update, context))
+    assert search.active is False
+    assert "gruppo configurato" in reply_text(update)
+
+    # Nel gruppo: riattivato senza le fasce ereditate (/monitora
+    # crea senza filtri orari).
+    update, context = make_update(["PSA", "CAG", "06-02-2027", "07-02-2027"])
+    asyncio.run(bot.monitora(update, context))
+    assert search.active is True
+    assert search.earliest_departure_hour is None
+    assert search.latest_departure_hour is None
+    assert search.earliest_departure_minute is None
+    assert search.latest_departure_minute is None
+
+
+def test_fingerprint_invalidated_by_demotion_and_reactivation(session):
+    promoted = make_search(session, monitor_type=MonitorType.AUTO_WEEKEND,
+                           full_monitoring=True)
+    fingerprint = scheduler._search_fingerprint(promoted)
+    bot._delete_search(session, promoted)  # de-promozione
+    session.commit()
+    assert scheduler._search_fingerprint(promoted) != fingerprint
+
+    manual = make_search(session, departure_day=13, return_day=14)
+    fingerprint = scheduler._search_fingerprint(manual)
+    bot._delete_search(session, manual)
+    session.commit()
+    manual.active = True  # riattivazione stessa configurazione
+    from models import bump_lifecycle_revision
+    bump_lifecycle_revision(manual)
+    session.commit()
+    result = SimpleNamespace(source="ryanair", price_eur=50.0,
+                             departure_time="10:00", return_time=None)
+    asyncio.run(scheduler._store_result(
+        session, AsyncMock(), manual, result,
+        expected_fingerprint=fingerprint))
+    # Risultato partito prima dell'eliminazione: scartato.
+    assert session.query(PriceSnapshot).count() == 0
+
+
+def test_modify_duplicate_legacy_calendar_day(session):
+    # Automatico legacy con le 17:00 nelle date, stesso giorno.
+    legacy = MonitoredSearch(
+        origin="PSA", destination="CAG",
+        departure_date=datetime(2027, 2, 6, 17),
+        return_date=datetime(2027, 2, 7, 17),
+        monitor_type=MonitorType.AUTO_WEEKEND, telegram_topic_id=11,
+        full_monitoring=True)
+    session.add(legacy)
+    session.flush()
+    legacy.flight_key = build_flight_key(legacy)
+    session.commit()
+    other = make_search(session, monitor_type=MonitorType.AUTO_WEEKEND,
+                        full_monitoring=True, departure_day=13,
+                        return_day=14)
+    changes = bot._parse_modifica_args(["06-02-2027", "07-02-2027"])
+    with pytest.raises(ValueError, match="duplicati"):
+        bot._modify_search(session, other, changes)
+    session.rollback()
+
+    # Stesso giorno di calendario della propria data legacy: nessuna
+    # modifica di data, nessuna baseline azzerata, timestamp conservato.
+    changes = bot._parse_modifica_args(["06-02-2027", "07-02-2027"])
+    summary = bot._modify_search(session, legacy, changes, now=BASE_TIME)
+    session.commit()
+    assert summary["dates_changed"] is False
+    assert legacy.departure_date == datetime(2027, 2, 6, 17)
+    assert legacy.alert_baseline_reset_at is None
+
+
+def test_promoted_explicit_window_survives_auto_sync(session):
+    from auto_routes import default_config, sync_auto_searches
+    # Sabato 02/01/2027 -> domenica 03/01/2027 PSA->CAG (weekend
+    # Cagliari, andata sabato tutto il giorno di default).
+    promoted = MonitoredSearch(
+        origin="PSA", destination="CAG",
+        departure_date=datetime(2027, 1, 2),
+        return_date=datetime(2027, 1, 3),
+        monitor_type=MonitorType.AUTO_WEEKEND, telegram_topic_id=13,
+        full_monitoring=True)
+    session.add(promoted)
+    session.flush()
+    promoted.flight_key = build_flight_key(promoted)
+    session.commit()
+    changes = bot._parse_modifica_args(["andata", "06:00-12:00"])
+    bot._modify_search(session, promoted, changes)
+    session.commit()
+    assert promoted.explicit_window_override is True
+
+    sync_auto_searches(session, default_config(), 2,
+                       {("PSA", "CAG"): 11, ("CAG", "PSA"): 12},
+                       now=datetime(2026, 12, 29))
+    session.commit()
+    # La sync non sovrascrive la fascia esplicita del promosso.
+    assert promoted.earliest_departure_minute == 360
+    assert promoted.latest_departure_minute == 720
+    assert promoted.full_monitoring is True
+
+
+def _add_snapshot_with_metadata(session, search, price, when):
+    snap = PriceSnapshot(
+        search_id=search.id, source="ryanair", price_eur=price,
+        days_before_departure=50, scraped_at=when,
+        search_departure_date=search.departure_date,
+        search_return_date=search.return_date,
+        search_red_period_name=search.red_period_name)
+    session.add(snap)
+    session.commit()
+    return snap
+
+
+def test_snapshot_metadata_preserved_after_date_change(session):
+    from baseline import get_baseline
+    from history import route_statistics
+    search = make_search(session)  # febbraio 2027, nessun periodo rosso
+    for i in range(5):
+        _add_snapshot_with_metadata(
+            session, search, 80.0 + i, BASE_TIME + timedelta(hours=i))
+    # Sposta a Ferragosto: gli snapshot di febbraio non devono
+    # seguirlo nelle statistiche ne' nella baseline Ferragosto.
+    changes = bot._parse_modifica_args(["10-08-2027", "12-08-2027"])
+    bot._modify_search(session, search, changes,
+                       now=BASE_TIME + timedelta(days=1))
+    session.commit()
+    assert search.red_period_name == "Ferragosto"
+
+    stats = route_statistics(session, origin="PSA", destination="CAG")
+    assert len(stats) == 1
+    assert stats[0].cheapest_month.month == 2  # febbraio, non agosto
+    assert stats[0].priciest_month.month == 2
+
+    red = get_baseline(session, "PSA", "CAG", 70.0, "Ferragosto")
+    assert red.sample_count == 0  # niente prezzi di febbraio a Ferragosto
+    normal = get_baseline(session, "PSA", "CAG", 70.0, None)
+    assert normal.sample_count == 5
+
+
+def test_alert_skips_candidate_before_baseline_reset(session):
+    search = make_search(session)
+    candidate = add_snapshot(session, search, "ryanair", 40.0, BASE_TIME)
+    # /modifica committata mentre la valutazione aspettava il lock:
+    # il candidato (prezzo obiettivo) e' precedente al reset.
+    changes = bot._parse_modifica_args(["20-02-2027", "22-02-2027"])
+    bot._modify_search(session, search, changes,
+                       now=BASE_TIME + timedelta(hours=1))
+    session.commit()
+    assert run_alert(session, search, candidate
+                     ).send_message.await_count == 0
+
+    # Ricerca eliminata nel frattempo: nessun alert.
+    other = make_search(session, departure_day=13, return_day=14)
+    candidate = add_snapshot(session, other, "ryanair", 40.0, BASE_TIME)
+    bot._delete_search(session, other)
+    session.commit()
+    assert run_alert(session, other, candidate
+                     ).send_message.await_count == 0
+
+
+def test_backfill_snapshot_metadata_idempotent(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'backfill.db'}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    with factory() as s:
+        search = make_search(s)
+        snap = add_snapshot(s, search, "ryanair", 80.0, BASE_TIME)
+        assert snap.search_departure_date is None
+        search_id, snap_id = search.id, snap.id
+    db._backfill_snapshot_metadata(engine)
+    with factory() as s:
+        snap = s.get(PriceSnapshot, snap_id)
+        assert snap.search_departure_date == datetime(2027, 2, 6)
+        assert snap.search_return_date == datetime(2027, 2, 7)
+        # Sposta la ricerca: un secondo backfill non tocca lo
+        # snapshot gia' riempito.
+        search = s.get(MonitoredSearch, search_id)
+        search.departure_date = datetime(2027, 8, 10)
+        search.return_date = None
+        search.red_period_name = "Ferragosto"
+        s.commit()
+    db._backfill_snapshot_metadata(engine)
+    with factory() as s:
+        snap = s.get(PriceSnapshot, snap_id)
+        assert snap.search_departure_date == datetime(2027, 2, 6)
+        assert snap.search_return_date == datetime(2027, 2, 7)
+        assert snap.search_red_period_name is None
+    engine.dispose()

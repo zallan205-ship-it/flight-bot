@@ -116,6 +116,21 @@ async def _search_alert_lock(session: Session, search_id: int):
 async def maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
                             new_snapshot: PriceSnapshot) -> None:
     async with _search_alert_lock(session, search.id):
+        # Rilettura dopo l'acquisizione del lock (review CodeRabbit
+        # PR #21): mentre si aspettava, /elimina o /modifica possono
+        # aver committato; expire_on_commit=False lascerebbe la
+        # valutazione sullo stato vecchio (attivita', date, baseline)
+        # e un candidato precedente al reset potrebbe ancora
+        # generare un alert obiettivo obsoleto.
+        if search in session:
+            session.expire(search)
+        if getattr(search, "active", True) is False:
+            return
+        baseline_reset_at = getattr(search, "alert_baseline_reset_at", None)
+        if (baseline_reset_at is not None
+                and new_snapshot.scraped_at is not None
+                and new_snapshot.scraped_at <= baseline_reset_at):
+            return
         await _maybe_send_alert(session, bot, search, new_snapshot)
 
 

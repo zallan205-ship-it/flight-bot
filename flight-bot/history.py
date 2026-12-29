@@ -25,7 +25,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from enum import Enum
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from models import MonitoredSearch, PriceSnapshot
@@ -161,7 +161,11 @@ def route_statistics(session: Session, origin: str | None = None,
             MonitoredSearch.origin,
             MonitoredSearch.destination,
             PriceSnapshot.source,
-            MonitoredSearch.departure_date,
+            # Data di partenza originale dello snapshot: dopo un
+            # /modifica che sposta le date, i prezzi vecchi restano
+            # nel loro mese, non in quello nuovo (Major PR #21).
+            func.coalesce(PriceSnapshot.search_departure_date,
+                          MonitoredSearch.departure_date),
             PriceSnapshot.price_eur,
         )
         .join(MonitoredSearch, PriceSnapshot.search_id == MonitoredSearch.id)

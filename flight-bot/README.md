@@ -41,14 +41,21 @@ menu "/" di Telegram tutti i comandi disponibili.
 Gestione monitoraggi manuali/promossi: `/elenco` mostra per ciascuno i
 pulsanti Modifica/Elimina. `/elimina CHIAVE` (con conferma) disattiva un
 manuale conservando lo storico per le statistiche; un promosso torna
-automatico sulla stessa riga. `/modifica CHIAVE GG-MM-AAAA
-[GG-MM-AAAA|senza-ritorno] [andata FASCIA] [ritorno FASCIA]` cambia date
-e/o fasce orarie con la stessa chiave: il cambio date azzera la baseline
-degli alert (i prezzi delle vecchie date restano per le statistiche ma
-non generano confronti), il cambio sola fascia mantiene la continuità.
+automatico sulla stessa riga. `/modifica CHIAVE [GG-MM-AAAA
+[GG-MM-AAAA|senza-ritorno]] [andata FASCIA] [ritorno FASCIA]` cambia date
+e/o fasce orarie con la stessa chiave (la data è facoltativa: es.
+`/modifica CHIAVE andata 06:00-12:00` cambia solo la fascia,
+`/modifica CHIAVE senza-ritorno` toglie solo il ritorno): il cambio date
+azzera la baseline degli alert (i prezzi delle vecchie date restano per
+le statistiche, attribuiti alle loro date originali, ma non generano
+confronti), il cambio sola fascia mantiene la continuità.
 Ricreare con `/monitora` la stessa configurazione di un monitoraggio
 eliminato riattiva la stessa riga (storico e limite giornaliero SerpApi
-conservati). Solo nel gruppo configurato. Ogni monitoraggio può avere
+conservati, fasce orarie azzerate come in una nuova creazione).
+`/elimina`, `/modifica`, i loro pulsanti in `/elenco` e la riattivazione
+via `/monitora` sono disponibili solo nel gruppo configurato;
+`/elenco` e la creazione di un nuovo monitoraggio con `/monitora` non
+hanno questo vincolo. Ogni monitoraggio può avere
 una nota libera (`/monitora ... nota testo`, `/modifica CHIAVE nota
 testo`, `nota rimuovi` la cancella), mostrata in `/elenco` e negli
 alert. `/cerca` e `/modifica` senza argomenti (come toccandoli dal menu

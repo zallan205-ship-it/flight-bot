@@ -21,6 +21,11 @@ _ADDITIVE_COLUMNS = [
     ("monitored_search", "latest_return_minute", "INTEGER"),
     ("monitored_search", "alert_baseline_reset_at", "TIMESTAMP"),
     ("monitored_search", "note", "VARCHAR(200)"),
+    ("monitored_search", "lifecycle_revision", "INTEGER"),
+    ("monitored_search", "explicit_window_override", "BOOLEAN"),
+    ("price_snapshot", "search_departure_date", "TIMESTAMP"),
+    ("price_snapshot", "search_return_date", "TIMESTAMP"),
+    ("price_snapshot", "search_red_period_name", "VARCHAR(64)"),
 ]
 
 
@@ -33,6 +38,46 @@ def init_db():
     """
     Base.metadata.create_all(engine)
     _ensure_additive_columns(engine)
+    _backfill_snapshot_metadata(engine)
+
+
+def _backfill_snapshot_metadata(bind):
+    """Riempie i metadati snapshot legacy dai valori correnti.
+
+    Solo righe con search_departure_date NULL (precedenti alle
+    colonne): gli snapshot nuovi portano sempre la data di andata,
+    quindi un ritorno/periodo NULL catturato esplicitamente non
+    viene mai sovrascritto a un riavvio successivo. Corretto finche'
+    /modifica non ha spostato date prima dell'introduzione delle
+    colonne (la funzionalita' nasce con la stessa PR). Idempotente.
+    """
+    inspector = inspect(bind)
+    tables = set(inspector.get_table_names())
+    if not {"price_snapshot", "monitored_search"} <= tables:
+        return
+    columns = {c["name"] for c in inspector.get_columns("price_snapshot")}
+    if "search_departure_date" not in columns:
+        return
+    search_columns = {c["name"]
+                      for c in inspector.get_columns("monitored_search")}
+    if not {"departure_date", "return_date", "red_period_name"} \
+            <= search_columns:
+        return
+    statement = (
+        "UPDATE price_snapshot SET "
+        "search_departure_date = (SELECT departure_date FROM "
+        "monitored_search WHERE monitored_search.id = "
+        "price_snapshot.search_id), "
+        "search_return_date = (SELECT return_date FROM "
+        "monitored_search WHERE monitored_search.id = "
+        "price_snapshot.search_id), "
+        "search_red_period_name = (SELECT red_period_name FROM "
+        "monitored_search WHERE monitored_search.id = "
+        "price_snapshot.search_id) "
+        "WHERE search_departure_date IS NULL"
+    )
+    with bind.begin() as connection:
+        connection.execute(text(statement))
 
 
 def _ensure_additive_columns(bind):

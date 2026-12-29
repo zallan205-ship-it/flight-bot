@@ -75,7 +75,10 @@ from alert_thresholds import (
 )
 from db import SessionLocal
 from history import MIN_HISTORY_SAMPLES, route_statistics
-from models import MonitoredSearch, MonitorType, build_flight_key
+from models import (
+    MonitoredSearch, MonitorType, build_flight_key,
+    bump_lifecycle_revision, lifecycle_revision_of,
+)
 from calibration import _find_red_period
 from scrape_runner import ScrapeRunnerClosed, run_scrape
 from scrapers.google_flights import ScraperError
@@ -190,14 +193,35 @@ async def monitora(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
         if existing:
+            # Riattivazione: nuova scrittura introdotta da questa PR,
+            # quindi solo dal gruppo configurato (la creazione di un
+            # nuovo monitoraggio resta com'era). Review CodeRabbit.
+            chat = update.effective_chat
+            if chat is None or chat.id != TELEGRAM_CHAT_ID:
+                await update.message.reply_text(
+                    "La riattivazione di un monitoraggio eliminato è "
+                    "disponibile solo nel gruppo configurato del bot.")
+                return
             # Stessa configurazione di un monitoraggio eliminato/scaduto:
             # si riattiva la stessa riga (vincolo di unicita' su
             # rotta+date+tipo), conservando chiave, storico e gate
             # giornaliero SerpApi: elimina+ricrea non aggira i limiti.
+            # Fasce azzerate: /monitora crea senza filtri orari, la
+            # riattivazione non deve ereditare in silenzio le fasce
+            # di un vecchio /cerca o /modifica.
             existing.active = True
             existing.full_monitoring = True
             existing.telegram_topic_id = TOPIC_MANUAL
             existing.red_period_name = red_period.name if red_period else None
+            existing.earliest_departure_hour = None
+            existing.latest_departure_hour = None
+            existing.earliest_return_hour = None
+            existing.latest_return_hour = None
+            existing.earliest_departure_minute = None
+            existing.latest_departure_minute = None
+            existing.earliest_return_minute = None
+            existing.latest_return_minute = None
+            bump_lifecycle_revision(existing)
             if note is not None:
                 existing.note = note
             session.commit()
@@ -250,6 +274,8 @@ def _promote_search(session, search: MonitoredSearch) -> str:
         return "already"
     search.full_monitoring = True
     search.telegram_topic_id = TOPIC_MANUAL
+    search.explicit_window_override = False
+    bump_lifecycle_revision(search)
     session.flush()
     return "promoted"
 
@@ -545,6 +571,7 @@ async def gestisci_selezione(update: Update, context: ContextTypes.DEFAULT_TYPE)
             existing.latest_departure_minute = None
             existing.earliest_return_minute = None
             existing.latest_return_minute = None
+            bump_lifecycle_revision(existing)
             session.commit()
             await query.edit_message_text(
                 f"Monitoraggio riattivato ({existing.flight_key}): "
@@ -642,6 +669,8 @@ def _delete_search(session, search: MonitoredSearch) -> str:
         if not search.full_monitoring:
             return "auto"
         search.full_monitoring = False
+        search.explicit_window_override = False
+        bump_lifecycle_revision(search)
         for route in AUTO_ROUTES:
             if (route["origin"], route["destination"]) == \
                     (search.origin, search.destination):
@@ -650,6 +679,7 @@ def _delete_search(session, search: MonitoredSearch) -> str:
         session.flush()
         return "demoted"
     search.active = False
+    bump_lifecycle_revision(search)
     session.flush()
     return "deleted"
 
@@ -751,17 +781,34 @@ def _modify_search(session, search: MonitoredSearch, changes: dict,
         raise ValueError(
             "La data di ritorno attuale è prima della nuova andata: "
             "indica anche la nuova data di ritorno o senza-ritorno.")
-    dates_changed = (new_departure, new_return) != \
-        (search.departure_date, search.return_date)
+    # Identita' per giorno di calendario, come la sync automatica:
+    # le righe automatiche legacy portano le 17:00 nelle date, e un
+    # confronto esatto sui timestamp mancherebbe il duplicato sullo
+    # stesso giorno (review CodeRabbit PR #21). Stesso giorno =
+    # nessuna modifica di data: si conserva il timestamp esistente
+    # e non si azzera la baseline per un non-cambiamento.
+    def _same_day(a, b):
+        return (a is None and b is None) or (
+            a is not None and b is not None and a.date() == b.date())
+
+    departure_changed = not _same_day(new_departure, search.departure_date)
+    return_changed = not _same_day(new_return, search.return_date)
+    dates_changed = departure_changed or return_changed
+    if not departure_changed:
+        new_departure = search.departure_date
+    if not return_changed:
+        new_return = search.return_date
     if dates_changed:
-        duplicate = session.query(MonitoredSearch).filter(
+        candidates = session.query(MonitoredSearch).filter(
             MonitoredSearch.id != search.id,
             MonitoredSearch.origin == search.origin,
             MonitoredSearch.destination == search.destination,
-            MonitoredSearch.departure_date == new_departure,
-            MonitoredSearch.return_date == new_return,
             MonitoredSearch.monitor_type == search.monitor_type,
-        ).first()
+        ).all()
+        duplicate = next(
+            (c for c in candidates
+             if _same_day(c.departure_date, new_departure)
+             and _same_day(c.return_date, new_return)), None)
         if duplicate is not None:
             state = "attivo" if duplicate.active else "non attivo"
             raise ValueError(
@@ -772,24 +819,35 @@ def _modify_search(session, search: MonitoredSearch, changes: dict,
     search.return_date = new_return
     for leg, window in changes["windows"].items():
         _apply_window(search, leg, window)
+    if changes["windows"] and search.monitor_type == MonitorType.AUTO_WEEKEND:
+        # Fascia esplicita su un promosso: la sync automatica non la
+        # deve sovrascrivere (review CodeRabbit PR #21).
+        search.explicit_window_override = True
     if dates_changed:
         red_period = _find_red_period(new_departure)
         search.red_period_name = red_period.name if red_period else None
         search.alert_baseline_reset_at = now
     if changes.get("note_changed"):
         search.note = changes.get("note")
+    bump_lifecycle_revision(search)
     session.flush()
     return {"dates_changed": dates_changed,
             "windows_changed": bool(changes["windows"]),
             "note_changed": bool(changes.get("note_changed"))}
 
 
-def _confirmation_keyboard(search_id: int) -> InlineKeyboardMarkup:
+def _confirmation_keyboard(search: MonitoredSearch) -> InlineKeyboardMarkup:
+    # Conferma legata alla revisione (review CodeRabbit PR #21): se
+    # nel frattempo il monitoraggio viene modificato, eliminato e
+    # riattivato o de-promosso, la revisione avanza e questa
+    # conferma vecchia non elimina la configurazione nuova.
+    revision = lifecycle_revision_of(search)
     return InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ Sì, elimina",
-                             callback_data=f"delok|{search_id}"),
+        InlineKeyboardButton(
+            "✅ Sì, elimina",
+            callback_data=f"delok|{search.id}|{revision}"),
         InlineKeyboardButton("↩️ Annulla",
-                             callback_data=f"delno|{search_id}"),
+                             callback_data=f"delno|{search.id}"),
     ]])
 
 
@@ -836,7 +894,7 @@ async def elimina(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"con /automatiche, non si elimina singolarmente.")
             return
         text = _delete_confirmation_text(search)
-        keyboard = _confirmation_keyboard(search.id)
+        keyboard = _confirmation_keyboard(search)
     finally:
         session.close()
     await update.message.reply_text(text, reply_markup=keyboard)
@@ -918,9 +976,11 @@ async def gestisci_pulsanti_elenco(update: Update,
             show_alert=True)
         return
     try:
-        action, raw_id = query.data.split("|", 1)
-        search_id = int(raw_id)
-    except (ValueError, AttributeError):
+        parts = query.data.split("|")
+        action = parts[0]
+        search_id = int(parts[1])
+        confirmation_revision = int(parts[2]) if len(parts) > 2 else None
+    except (ValueError, AttributeError, IndexError):
         await query.answer("Errore nel leggere il pulsante.", show_alert=True)
         return
 
@@ -965,9 +1025,16 @@ async def gestisci_pulsanti_elenco(update: Update,
             if query.message is not None:
                 await query.message.reply_text(
                     _delete_confirmation_text(search),
-                    reply_markup=_confirmation_keyboard(search.id))
+                    reply_markup=_confirmation_keyboard(search))
             return
         if action == "delok":
+            if confirmation_revision != lifecycle_revision_of(search):
+                await query.answer(
+                    f"{flight_key} è cambiato dopo questa conferma: "
+                    "niente eliminato, richiedi di nuovo l'eliminazione "
+                    "per confermare la configurazione attuale.",
+                    show_alert=True)
+                return
             outcome = _delete_search(session, search)
             if outcome in ("deleted", "demoted"):
                 session.commit()

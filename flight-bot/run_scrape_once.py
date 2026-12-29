@@ -88,6 +88,9 @@ async def main():
                 search_id=search.id, source="google_flights",
                 price_eur=result.price_eur, days_before_departure=days_before,
                 departure_time=result.departure_time, return_time=result.return_time,
+                search_departure_date=search.departure_date,
+                search_return_date=search.return_date,
+                search_red_period_name=search.red_period_name,
             )
             session.add(snapshot)
             session.commit()

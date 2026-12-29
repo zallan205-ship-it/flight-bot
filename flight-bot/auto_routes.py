@@ -462,7 +462,12 @@ def sync_auto_searches(session, config, horizon_weeks: int, topic_by_route,
             if not search.full_monitoring:
                 search.telegram_topic_id = topic_by_route[
                     (combination.origin, combination.destination)]
-        _apply_windows(search, combination)
+        # Fascia esplicita di un promosso (/modifica): la sync non la
+        # sovrascrive con quella automatica (review CodeRabbit PR
+        # #21). Senza override, comportamento invariato.
+        if not (search.full_monitoring
+                and getattr(search, "explicit_window_override", False)):
+            _apply_windows(search, combination)
         search.active = True
 
     today = now.date()

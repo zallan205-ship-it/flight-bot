@@ -38,24 +38,38 @@ def _find_red_period(date: datetime) -> RedPeriod | None:
 
 def recalibrate(session: Session) -> None:
     """Da chiamare periodicamente (es. 1 volta a settimana) dallo scheduler."""
-    searches = session.execute(
-        select(MonitoredSearch).where(MonitoredSearch.red_period_name.is_not(None))
-    ).scalars().all()
+    rows = session.execute(
+        select(MonitoredSearch, PriceSnapshot)
+        .join(PriceSnapshot, PriceSnapshot.search_id == MonitoredSearch.id)
+    ).all()
+
+    # Campione = volo specifico nella sua configurazione originale:
+    # (ricerca, data di partenza catturata sullo snapshot). Dopo un
+    # /modifica che sposta le date, gli snapshot vecchi restano nel
+    # loro periodo rosso invece di seguire la ricerca (Major PR #21);
+    # gli snapshot legacy senza metadati usano i valori correnti.
+    cheapest_by_flight: dict[tuple, tuple[str, str, str, int]] = {}
+    for search, snapshot in rows:
+        if snapshot.search_departure_date is not None:
+            period = snapshot.search_red_period_name
+            departure = snapshot.search_departure_date
+        else:
+            period = search.red_period_name
+            departure = search.departure_date
+        if period is None:
+            continue
+        flight = (search.id, departure)
+        current = cheapest_by_flight.get(flight)
+        if current is None or snapshot.price_eur < current[0]:
+            cheapest_by_flight[flight] = (
+                snapshot.price_eur, period, search.origin,
+                search.destination, snapshot.days_before_departure)
 
     # raggruppa per (periodo, origin, destination)
-    groups: dict[tuple[str, str, str], list[int]] = defaultdict(list)  # -> lista di days_before al minimo prezzo
-
-    for search in searches:
-        snapshots = session.execute(
-            select(PriceSnapshot)
-            .where(PriceSnapshot.search_id == search.id)
-            .order_by(PriceSnapshot.price_eur.asc())
-        ).scalars().all()
-        if not snapshots:
-            continue
-        cheapest = snapshots[0]
-        key = (search.red_period_name, search.origin, search.destination)
-        groups[key].append(cheapest.days_before_departure)
+    groups: dict[tuple[str, str, str], list[int]] = defaultdict(list)
+    for _price, period, origin, destination, days_before in \
+            cheapest_by_flight.values():
+        groups[(period, origin, destination)].append(days_before)
 
     for (period_name, origin, destination), days_list in groups.items():
         period_config = next((p for p in RED_PERIODS if p.name == period_name), None)
