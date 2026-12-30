@@ -53,10 +53,22 @@ Comandi Telegram per la gestione dei monitoraggi.
 
   Pulsante "⭐ Promuovi" negli alert automatici: promuove la ricerca a
   monitoraggio completo, come /monitora CHIAVE.
+
+  Duplicati tra ricerche (decisione Alexander 2026-12-30): se
+  /monitora o la selezione di un volo da /cerca cadono su rotta e
+  giorni gia' coperti da un'automatica attiva, niente viene creato
+  finche' Alexander non sceglie con i pulsanti tra promuovere
+  l'automatica (fascia weekend, anche rincari) e creare una manuale
+  separata (tutti gli orari da /monitora, fascia del volo scelto da
+  /cerca). /modifica che sposta su date di una gemella e promozione
+  con manuale gemella esistente avvisano senza bloccare; nessuna
+  pulizia automatica dei duplicati esistenti e nessun gate alert
+  tra ricerche gemelle.
 """
 import logging
 import re
-from datetime import datetime
+import secrets
+from datetime import datetime, timedelta
 
 from telegram import (Update, ForceReply, InlineKeyboardButton,
                       InlineKeyboardMarkup, MessageEntity)
@@ -117,6 +129,230 @@ def _split_note_arg(args: list[str]) -> tuple[list[str], str | None]:
         return args, None
     index = lowered.index("nota")
     return args[:index], _validate_note(" ".join(args[index + 1:]))
+
+
+# ---------------------------------------------------------------------------
+# Duplicati tra ricerche diverse (Gap 3 audit deduplicazione,
+# decisione Alexander 2026-12-30): scelta esplicita alla creazione
+# quando esiste un'automatica attiva stessa rotta e stessi giorni di
+# calendario. Nessun blocco silenzioso, nessuna fusione, nessuna
+# pulizia automatica dei duplicati gia' esistenti, nessun gate a
+# livello di alert tra ricerche gemelle (fasce/topic diversi possono
+# essere voluti: la manuale senza fascia copre orari che
+# l'automatica esclude, la /cerca segue un volo specifico).
+# ---------------------------------------------------------------------------
+
+_DUP_CHOICE_TIMEOUT = timedelta(minutes=15)
+
+
+def _same_calendar_day(a, b) -> bool:
+    """Stesso giorno di calendario (o entrambi assenti).
+
+    Le righe automatiche legacy portano le 17:00 nelle date: un
+    confronto esatto sui timestamp mancherebbe la gemella sullo
+    stesso giorno (come in _modify_search, review PR #21).
+    """
+    return (a is None and b is None) or (
+        a is not None and b is not None and a.date() == b.date())
+
+
+def _find_twin(session, origin, destination, departure, return_date,
+               monitor_type, exclude_id=None, active_only=True):
+    """Ricerca gemella stessa rotta e stessi giorni di calendario.
+
+    Tra piu' candidate preferisce un'automatica non ancora promossa
+    (quella promuovibile) e poi la piu' vecchia.
+    """
+    candidates = session.query(MonitoredSearch).filter(
+        MonitoredSearch.origin == origin,
+        MonitoredSearch.destination == destination,
+        MonitoredSearch.monitor_type == monitor_type,
+    ).all()
+    twins = [c for c in candidates
+             if c.id != exclude_id
+             and (c.active or not active_only)
+             and _same_calendar_day(c.departure_date, departure)
+             and _same_calendar_day(c.return_date, return_date)]
+    if not twins:
+        return None
+    twins.sort(key=lambda c: (bool(c.full_monitoring), c.id))
+    return twins[0]
+
+
+def _manual_twin_warning(session, search) -> str:
+    """Avviso (non blocco) se esiste una manuale gemella attiva."""
+    twin = _find_twin(
+        session, search.origin, search.destination,
+        search.departure_date, search.return_date,
+        MonitorType.MANUAL, exclude_id=search.id)
+    if twin is None:
+        return ""
+    return (f"\n⚠️ Esiste già un monitoraggio manuale gemello attivo "
+            f"({twin.flight_key}) stessa rotta e stesse date: "
+            f"entrambi restano attivi e possono generare alert doppi "
+            f"(fasce e topic diversi). Nessuna pulizia automatica: "
+            f"se non lo vuoi, elimina uno dei due con /elimina.")
+
+
+def _duplicate_twin_warning(summary: dict) -> str:
+    """Avviso /modifica quando le nuove date cadono su una gemella."""
+    twin_key = summary.get("duplicate_twin_key")
+    if not twin_key:
+        return ""
+    kind = ("automatico" if summary.get("duplicate_twin_type")
+            == MonitorType.AUTO_WEEKEND else "manuale")
+    return (f"\n⚠️ Avviso duplicato: esiste già un monitoraggio "
+            f"{kind} gemello attivo ({twin_key}) stessa rotta e "
+            f"stesse date: entrambi restano attivi e possono "
+            f"generare alert doppi (fasce e topic diversi). Nessuna "
+            f"pulizia automatica: se non lo vuoi, elimina uno dei "
+            f"due con /elimina.")
+
+
+def _create_or_reactivate_manual(session, *, origin, destination,
+                                 departure, return_date, windows,
+                                 note=None, note_provided=False,
+                                 chat_id=None):
+    """Crea o riattiva la manuale stessa rotta/giorni (senza commit).
+
+    Ritorna (esito, ricerca): "created", "reactivated",
+    "already_active" (manuale gemella attiva: niente duplicato) o
+    "reactivation_forbidden" (riattivazione fuori dal gruppo
+    configurato, come prima: la creazione nuova resta libera).
+    windows = (earliest_departure_hour, latest_departure_hour,
+    earliest_return_hour, latest_return_hour); le fasce a minuto
+    vengono azzerate, come nelle creazioni /monitora e /cerca.
+    """
+    active_twin = _find_twin(
+        session, origin, destination, departure, return_date,
+        MonitorType.MANUAL)
+    if active_twin is not None:
+        return "already_active", active_twin
+    existing = _find_twin(
+        session, origin, destination, departure, return_date,
+        MonitorType.MANUAL, active_only=False)
+    red_period = _find_red_period(departure)
+    if existing is not None:
+        # Riattivazione: nuova scrittura, quindi solo dal gruppo
+        # configurato (review CodeRabbit PR #21). Stessa riga:
+        # chiave, storico e gate giornaliero SerpApi conservati,
+        # elimina+ricrea non aggira i limiti. Fasce sostituite da
+        # quelle della nuova richiesta, mai ereditate in silenzio.
+        if chat_id != TELEGRAM_CHAT_ID:
+            return "reactivation_forbidden", existing
+        existing.active = True
+        existing.full_monitoring = True
+        existing.telegram_topic_id = TOPIC_MANUAL
+        existing.red_period_name = red_period.name if red_period else None
+        (existing.earliest_departure_hour, existing.latest_departure_hour,
+         existing.earliest_return_hour,
+         existing.latest_return_hour) = windows
+        existing.earliest_departure_minute = None
+        existing.latest_departure_minute = None
+        existing.earliest_return_minute = None
+        existing.latest_return_minute = None
+        bump_lifecycle_revision(existing)
+        # Riattivazione = nuova vita: il livello gia' notificato
+        # della vita precedente non deve frenare il primo alert
+        # (deduplicazione, decisione Alexander 2026-12-30).
+        bump_dedup_reset_revision(existing)
+        session.query(AlertDedupState).filter_by(
+            search_id=existing.id).delete()
+        if note_provided:
+            existing.note = note
+        session.flush()
+        return "reactivated", existing
+
+    new_search = MonitoredSearch(
+        origin=origin, destination=destination,
+        departure_date=departure, return_date=return_date,
+        monitor_type=MonitorType.MANUAL,
+        telegram_topic_id=TOPIC_MANUAL,
+        red_period_name=red_period.name if red_period else None,
+        # i monitoraggi manuali segnalano sempre anche i rincari
+        full_monitoring=True,
+        earliest_departure_hour=windows[0],
+        latest_departure_hour=windows[1],
+        earliest_return_hour=windows[2],
+        latest_return_hour=windows[3],
+        note=note if note_provided else None,
+    )
+    session.add(new_search)
+    session.flush()
+    new_search.flight_key = build_flight_key(new_search)
+    return "created", new_search
+
+
+def _dup_choice_keyboard(context, kind, auto, separate_label, **extra):
+    """Registra la scelta pendente e ritorna la tastiera.
+
+    Stato in context.user_data con token e scadenza, come le
+    procedure guidate: un pulsante vecchio, di un altro utente o di
+    una scelta precedente non agisce. La nota di /monitora resta
+    nello stato (non entra nel callback_data, limite 64 byte).
+    """
+    token = secrets.token_hex(4)
+    pending = {
+        "token": token, "kind": kind, "auto_id": auto.id,
+        "origin": auto.origin, "destination": auto.destination,
+        "started_at": datetime.now(), **extra,
+    }
+    user_data = getattr(context, "user_data", None)
+    if user_data is None:
+        user_data = {}
+        context.user_data = user_data
+    user_data["dup_choice"] = pending
+    if auto.full_monitoring:
+        promote_label = "⭐ Tieni automatica già promossa"
+    else:
+        promote_label = "⭐ Promuovi automatica (fascia weekend, anche rincari)"
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(promote_label,
+                              callback_data=f"dup|promote|{token}")],
+        [InlineKeyboardButton(separate_label,
+                              callback_data=f"dup|separate|{token}")],
+        [InlineKeyboardButton("↩️ Annulla",
+                              callback_data=f"dup|cancel|{token}")],
+    ])
+
+
+def _dup_choice_text(kind, auto, origin, destination, departure,
+                     return_date, inactive_manual=None):
+    dates = f"andata {departure:%d/%m/%Y}"
+    if return_date:
+        dates += f", ritorno {return_date:%d/%m/%Y}"
+    if auto.full_monitoring:
+        head = (f"⚠️ Esiste già un monitoraggio automatico promosso "
+                f"({auto.flight_key}) per {origin} → {destination}, "
+                f"{dates}: è già in monitoraggio completo (ribassi + "
+                f"rincari, fascia weekend).")
+        promote_line = ("• Tieni automatica già promossa: nessuna "
+                        "nuova ricerca.")
+    else:
+        head = (f"⚠️ Esiste già un monitoraggio automatico "
+                f"({auto.flight_key}) per {origin} → {destination}, "
+                f"{dates} (fascia weekend, solo ribassi finché non "
+                f"viene promosso).")
+        promote_line = ("• Promuovi automatica: stessa riga e "
+                        "storico, da ora anche rincari e topic "
+                        "manuale; la fascia weekend resta.")
+    if kind == "cerca":
+        separate_line = ("• Crea manuale separata: segue la fascia "
+                         "del volo scelto, mentre l'automatica "
+                         "segue la fascia weekend; due ricerche e "
+                         "due topic, possibili alert doppi.")
+    else:
+        separate_line = ("• Crea manuale separata: tutti gli orari, "
+                         "mentre l'automatica segue la fascia "
+                         "weekend; due ricerche e due topic, "
+                         "possibili alert doppi.")
+    text = (f"{head}\nNessun monitoraggio creato: scegli tu.\n"
+            f"{promote_line}\n{separate_line}")
+    if inactive_manual is not None:
+        text += (f"\nLa manuale separata riattiverebbe la chiave "
+                 f"{inactive_manual.flight_key} eliminata in "
+                 f"precedenza (storico conservato).")
+    return text
 
 
 def _departure_in_window(departure_time, fascia) -> bool:
@@ -205,82 +441,68 @@ async def monitora(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("Data di ritorno non valida, formato GG-MM-AAAA.")
             return
 
+    chat = update.effective_chat
     session = SessionLocal()
     try:
-        red_period = _find_red_period(departure)
-        existing = session.query(MonitoredSearch).filter_by(
-            origin=origin, destination=destination,
-            departure_date=departure, return_date=return_date,
-            monitor_type=MonitorType.MANUAL,
-        ).first()
-        if existing and existing.active:
+        active_manual = _find_twin(
+            session, origin, destination, departure, return_date,
+            MonitorType.MANUAL)
+        if active_manual is not None:
             await update.message.reply_text(
-                f"Questo volo è già sotto monitoraggio manuale (chiave {existing.flight_key})."
-            )
+                f"Questo volo è già sotto monitoraggio manuale "
+                f"(chiave {active_manual.flight_key}).")
             return
-        if existing:
-            # Riattivazione: nuova scrittura introdotta da questa PR,
-            # quindi solo dal gruppo configurato (la creazione di un
-            # nuovo monitoraggio resta com'era). Review CodeRabbit.
-            chat = update.effective_chat
-            if chat is None or chat.id != TELEGRAM_CHAT_ID:
-                await update.message.reply_text(
-                    "La riattivazione di un monitoraggio eliminato è "
-                    "disponibile solo nel gruppo configurato del bot.")
-                return
-            # Stessa configurazione di un monitoraggio eliminato/scaduto:
-            # si riattiva la stessa riga (vincolo di unicita' su
-            # rotta+date+tipo), conservando chiave, storico e gate
-            # giornaliero SerpApi: elimina+ricrea non aggira i limiti.
-            # Fasce azzerate: /monitora crea senza filtri orari, la
-            # riattivazione non deve ereditare in silenzio le fasce
-            # di un vecchio /cerca o /modifica.
-            existing.active = True
-            existing.full_monitoring = True
-            existing.telegram_topic_id = TOPIC_MANUAL
-            existing.red_period_name = red_period.name if red_period else None
-            existing.earliest_departure_hour = None
-            existing.latest_departure_hour = None
-            existing.earliest_return_hour = None
-            existing.latest_return_hour = None
-            existing.earliest_departure_minute = None
-            existing.latest_departure_minute = None
-            existing.earliest_return_minute = None
-            existing.latest_return_minute = None
-            bump_lifecycle_revision(existing)
-            # Riattivazione = nuova vita: il livello gia' notificato
-            # della vita precedente non deve frenare il primo alert
-            # (deduplicazione, decisione Alexander 2026-12-30).
-            bump_dedup_reset_revision(existing)
-            session.query(AlertDedupState).filter_by(
-                search_id=existing.id).delete()
-            if note is not None:
-                existing.note = note
-            session.commit()
-            msg = (f"Monitoraggio riattivato ({existing.flight_key}): "
-                   f"{origin} → {destination}, andata {departure:%d/%m/%Y}")
-            if return_date:
-                msg += f", ritorno {return_date:%d/%m/%Y}"
-            msg += "\nStorico precedente conservato."
-            await update.message.reply_text(msg)
+        auto_twin = _find_twin(
+            session, origin, destination, departure, return_date,
+            MonitorType.AUTO_WEEKEND)
+        if auto_twin is not None:
+            # Scelta esplicita (decisione Alexander 2026-12-30):
+            # nessuna creazione/riattivazione finche' non sceglie
+            # tra promuovere l'automatica e manuale separata.
+            inactive_manual = _find_twin(
+                session, origin, destination, departure, return_date,
+                MonitorType.MANUAL, active_only=False)
+            keyboard = _dup_choice_keyboard(
+                context, "monitora", auto_twin,
+                "Crea manuale separata (tutti gli orari)",
+                departure=departure, return_date=return_date,
+                note=note)
+            text = _dup_choice_text(
+                "monitora", auto_twin, origin, destination, departure,
+                return_date, inactive_manual=inactive_manual)
+            await update.message.reply_text(text, reply_markup=keyboard)
             return
 
-        new_search = MonitoredSearch(
-            origin=origin, destination=destination,
-            departure_date=departure, return_date=return_date,
-            monitor_type=MonitorType.MANUAL,
-            telegram_topic_id=TOPIC_MANUAL,
-            red_period_name=red_period.name if red_period else None,
-            full_monitoring=True,  # i monitoraggi manuali segnalano sempre anche i rincari
-            note=note,
-        )
-        session.add(new_search)
-        session.flush()
-        new_search.flight_key = build_flight_key(new_search)
+        outcome, search = _create_or_reactivate_manual(
+            session, origin=origin, destination=destination,
+            departure=departure, return_date=return_date,
+            windows=(None, None, None, None),
+            note=note, note_provided=note is not None,
+            chat_id=chat.id if chat is not None else None)
+        if outcome == "reactivation_forbidden":
+            await update.message.reply_text(
+                "La riattivazione di un monitoraggio eliminato è "
+                "disponibile solo nel gruppo configurato del bot.")
+            return
+        if outcome == "already_active":  # corsa con altra creazione
+            await update.message.reply_text(
+                f"Questo volo è già sotto monitoraggio manuale "
+                f"(chiave {search.flight_key}).")
+            return
+        red_period = _find_red_period(departure)
         session.commit()
-        flight_key = new_search.flight_key
+        flight_key = search.flight_key
     finally:
         session.close()
+
+    if outcome == "reactivated":
+        msg = (f"Monitoraggio riattivato ({flight_key}): "
+               f"{origin} → {destination}, andata {departure:%d/%m/%Y}")
+        if return_date:
+            msg += f", ritorno {return_date:%d/%m/%Y}"
+        msg += "\nStorico precedente conservato."
+        await update.message.reply_text(msg)
+        return
 
     msg = f"Monitoraggio attivato ({flight_key}): {origin} → {destination}, andata {departure:%d/%m/%Y}"
     if return_date:
@@ -320,10 +542,15 @@ async def _promuovi_volo(update: Update, flight_key: str):
             await update.message.reply_text(f"Nessun volo trovato con chiave {flight_key}.")
             return
 
+        # Avviso non bloccante: promuovere con una manuale gemella
+        # attiva crea due monitoraggi completi stesse date
+        # (decisione Alexander 2026-12-30, nessuna pulizia automatica).
+        twin_warning = _manual_twin_warning(session, search)
         outcome = _promote_search(session, search)
         if outcome == "already":
             await update.message.reply_text(
                 f"{flight_key} è già in monitoraggio completo (ribassi + rincari, topic monitoraggi manuali)."
+                + twin_warning
             )
             return
         if outcome == "inactive":
@@ -338,6 +565,7 @@ async def _promuovi_volo(update: Update, flight_key: str):
     await update.message.reply_text(
         f"{flight_key} promosso a monitoraggio completo: da ora segnala anche i rincari, "
         f"e i suoi alert usciranno nel topic dei monitoraggi manuali invece che in quello di rotta."
+        + twin_warning
     )
 
 
@@ -364,6 +592,7 @@ async def gestisci_promozione(update: Update, context: ContextTypes.DEFAULT_TYPE
             await query.answer("Ricerca non trovata.", show_alert=True)
             return
         flight_key = search.flight_key or f"#{search.id}"
+        twin_warning = _manual_twin_warning(session, search)
         outcome = _promote_search(session, search)
         if outcome == "promoted":
             session.commit()
@@ -389,7 +618,7 @@ async def gestisci_promozione(update: Update, context: ContextTypes.DEFAULT_TYPE
         await query.message.reply_text(
             f"⭐ {flight_key} promosso a monitoraggio completo: da ora "
             f"segnala anche i rincari, e i suoi alert usciranno nel topic "
-            f"dei monitoraggi manuali.")
+            f"dei monitoraggi manuali." + twin_warning)
 
 
 async def elenco(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -562,77 +791,70 @@ async def gestisci_selezione(update: Update, context: ContextTypes.DEFAULT_TYPE)
         ret_hour = int(ret_time.split(":")[0])
         earliest_return_hour = max(0, ret_hour - SEARCH_TIME_WINDOW_HOURS)
         latest_return_hour = min(23, ret_hour + SEARCH_TIME_WINDOW_HOURS)
+    windows = (earliest_departure_hour, latest_departure_hour,
+               earliest_return_hour, latest_return_hour)
 
+    chat = update.effective_chat
     session = SessionLocal()
     try:
-        red_period = _find_red_period(departure)
-        existing = session.query(MonitoredSearch).filter_by(
-            origin=origin, destination=destination,
-            departure_date=departure, return_date=return_date,
-            monitor_type=MonitorType.MANUAL,
-        ).first()
-        if existing and existing.active:
+        active_manual = _find_twin(
+            session, origin, destination, departure, return_date,
+            MonitorType.MANUAL)
+        if active_manual is not None:
             await query.edit_message_text(
-                f"Questo volo era già monitorato (chiave {existing.flight_key})."
+                f"Questo volo era già monitorato (chiave {active_manual.flight_key})."
             )
             return
-        if existing:
+        auto_twin = _find_twin(
+            session, origin, destination, departure, return_date,
+            MonitorType.AUTO_WEEKEND)
+        if auto_twin is not None:
+            # Scelta esplicita come /monitora (decisione Alexander
+            # 2026-12-30): la manuale segue la fascia del volo
+            # scelto, l'automatica la fascia weekend. Nessuna
+            # creazione finche' non sceglie.
+            inactive_manual = _find_twin(
+                session, origin, destination, departure, return_date,
+                MonitorType.MANUAL, active_only=False)
+            keyboard = _dup_choice_keyboard(
+                context, "cerca", auto_twin,
+                "Crea manuale separata (fascia del volo scelto)",
+                departure=departure, return_date=return_date,
+                dep_time=dep_time, ret_time=ret_time, windows=windows)
+            text = _dup_choice_text(
+                "cerca", auto_twin, origin, destination, departure,
+                return_date, inactive_manual=inactive_manual)
+            await query.edit_message_text(text, reply_markup=keyboard)
+            return
+
+        outcome, search = _create_or_reactivate_manual(
+            session, origin=origin, destination=destination,
+            departure=departure, return_date=return_date,
+            windows=windows,
+            chat_id=chat.id if chat is not None else None)
+        if outcome == "reactivation_forbidden":
             # Riattivazione solo dal gruppo configurato, come
             # /monitora: la selezione /cerca fuori gruppo non deve
             # riattivare la riga condivisa (Major CodeRabbit PR #21).
-            # La creazione di un nuovo monitoraggio resta com'era.
-            chat = update.effective_chat
-            if chat is None or chat.id != TELEGRAM_CHAT_ID:
-                await query.edit_message_text(
-                    "La riattivazione di un monitoraggio eliminato è "
-                    "disponibile solo nel gruppo configurato del bot.")
-                return
-            # Come /monitora: riattiva la stessa riga eliminata/scaduta,
-            # con le fasce del volo appena scelto.
-            existing.active = True
-            existing.full_monitoring = True
-            existing.telegram_topic_id = TOPIC_MANUAL
-            existing.red_period_name = red_period.name if red_period else None
-            existing.earliest_departure_hour = earliest_departure_hour
-            existing.latest_departure_hour = latest_departure_hour
-            existing.earliest_return_hour = earliest_return_hour
-            existing.latest_return_hour = latest_return_hour
-            existing.earliest_departure_minute = None
-            existing.latest_departure_minute = None
-            existing.earliest_return_minute = None
-            existing.latest_return_minute = None
-            bump_lifecycle_revision(existing)
-            # Come /monitora: riattivazione azzera il livello gia'
-            # notificato della vita precedente.
-            bump_dedup_reset_revision(existing)
-            session.query(AlertDedupState).filter_by(
-                search_id=existing.id).delete()
-            session.commit()
             await query.edit_message_text(
-                f"Monitoraggio riattivato ({existing.flight_key}): "
-                f"{origin} → {destination}, andata {departure:%d/%m/%Y} "
-                f"circa {dep_time}. Storico precedente conservato.")
+                "La riattivazione di un monitoraggio eliminato è "
+                "disponibile solo nel gruppo configurato del bot.")
             return
-
-        new_search = MonitoredSearch(
-            origin=origin, destination=destination,
-            departure_date=departure, return_date=return_date,
-            monitor_type=MonitorType.MANUAL,
-            telegram_topic_id=TOPIC_MANUAL,
-            red_period_name=red_period.name if red_period else None,
-            full_monitoring=True,
-            earliest_departure_hour=earliest_departure_hour,
-            latest_departure_hour=latest_departure_hour,
-            earliest_return_hour=earliest_return_hour,
-            latest_return_hour=latest_return_hour,
-        )
-        session.add(new_search)
-        session.flush()
-        new_search.flight_key = build_flight_key(new_search)
+        if outcome == "already_active":
+            await query.edit_message_text(
+                f"Questo volo era già monitorato (chiave {search.flight_key}).")
+            return
         session.commit()
-        flight_key = new_search.flight_key
+        flight_key = search.flight_key
     finally:
         session.close()
+
+    if outcome == "reactivated":
+        await query.edit_message_text(
+            f"Monitoraggio riattivato ({flight_key}): "
+            f"{origin} → {destination}, andata {departure:%d/%m/%Y} "
+            f"circa {dep_time}. Storico precedente conservato.")
+        return
 
     msg = (
         f"Monitoraggio attivato ({flight_key}): {origin} → {destination}, "
@@ -649,6 +871,192 @@ async def gestisci_selezione(update: Update, context: ContextTypes.DEFAULT_TYPE)
     msg += "."
 
     await query.edit_message_text(msg)
+
+
+async def gestisci_scelta_duplicato(update: Update,
+                                    context: ContextTypes.DEFAULT_TYPE):
+    """Callback scelta promuovi/crea separata su duplicato automatico.
+
+    Riverifica tutto al click: pulsante vecchio o di un'altra
+    sessione, gemella eliminata/disattivata/promossa nel frattempo o
+    manuale comparsa nel frattempo non devono agire alla cieca.
+    Promuovere resta solo nel gruppo configurato (come il pulsante
+    Promuovi); creare la manuale separata segue le regole di
+    creazione/riattivazione di /monitora e /cerca.
+    """
+    query = update.callback_query
+    try:
+        _, action, token = (query.data or "").split("|")
+    except ValueError:
+        await query.answer("Errore nel leggere la scelta.", show_alert=True)
+        return
+    user_data = getattr(context, "user_data", None) or {}
+    pending = user_data.get("dup_choice")
+    if (pending is None or pending.get("token") != token
+            or datetime.now() - pending["started_at"]
+            > _DUP_CHOICE_TIMEOUT):
+        if pending is not None and pending.get("token") == token:
+            user_data.pop("dup_choice", None)
+        await query.answer(
+            "Scelta scaduta o pulsante vecchio: niente creato, "
+            "ripeti il comando.", show_alert=True)
+        return
+    # Consuma subito la scelta: un doppio tocco non crea/promuove
+    # due volte. I rifiuti che lasciano alternative valide la
+    # ripristinano sotto, tenendo i pulsanti.
+    user_data.pop("dup_choice", None)
+
+    if action == "cancel":
+        await query.answer("Scelta annullata.")
+        await query.edit_message_text(
+            "↩️ Scelta annullata: nessun monitoraggio creato o promosso.")
+        return
+    if action not in ("promote", "separate"):
+        await query.answer("Pulsante non riconosciuto.", show_alert=True)
+        return
+
+    chat = update.effective_chat
+    chat_id = chat.id if chat is not None else None
+    origin, destination = pending["origin"], pending["destination"]
+    departure, return_date = pending["departure"], pending["return_date"]
+
+    if action == "promote" and chat_id != TELEGRAM_CHAT_ID:
+        user_data["dup_choice"] = pending
+        await query.answer(
+            "Promozione disponibile solo nel gruppo configurato del "
+            "bot: puoi comunque creare la manuale separata o "
+            "annullare.", show_alert=True)
+        return
+
+    session = SessionLocal()
+    try:
+        auto = session.query(MonitoredSearch).filter_by(
+            id=pending["auto_id"]).first()
+        auto_still_twin = (
+            auto is not None and auto.active
+            and auto.monitor_type == MonitorType.AUTO_WEEKEND
+            and auto.origin == origin
+            and auto.destination == destination
+            and _same_calendar_day(auto.departure_date, departure)
+            and _same_calendar_day(auto.return_date, return_date))
+
+        if action == "promote":
+            if not auto_still_twin:
+                await query.answer("Automatica gemella non più attiva.",
+                                   show_alert=True)
+                await query.edit_message_text(
+                    "L'automatica gemella non è più attiva o è "
+                    "cambiata: niente promosso e niente creato. "
+                    "Ripeti il comando se vuoi creare il monitoraggio.")
+                return
+            if auto.full_monitoring:
+                await query.answer("Già in monitoraggio completo.")
+                await query.edit_message_text(
+                    f"⭐ {auto.flight_key} è già in monitoraggio "
+                    f"completo (ribassi + rincari, fascia weekend): "
+                    f"nessuna manuale separata creata.")
+                return
+            active_manual = _find_twin(
+                session, origin, destination, departure, return_date,
+                MonitorType.MANUAL)
+            if active_manual is not None:
+                await query.answer("Manuale gemella già attiva.",
+                                   show_alert=True)
+                await query.edit_message_text(
+                    f"Nel frattempo è comparsa una manuale gemella "
+                    f"attiva ({active_manual.flight_key}): niente "
+                    f"promosso, per non duplicare il monitoraggio "
+                    f"completo.")
+                return
+            outcome = _promote_search(session, auto)
+            if outcome != "promoted":  # riverifica difensiva
+                await query.answer(
+                    "Automatica non più promuovibile.", show_alert=True)
+                await query.edit_message_text(
+                    "L'automatica gemella non è più promuovibile: "
+                    "niente promosso e niente creato.")
+                return
+            note = pending.get("note")
+            if note:
+                auto.note = note
+            session.commit()
+            flight_key = auto.flight_key
+            await query.answer(f"{flight_key} promosso ⭐")
+            text = (f"⭐ {flight_key} promosso a monitoraggio "
+                    f"completo: da ora segnala anche i rincari, e i "
+                    f"suoi alert usciranno nel topic dei monitoraggi "
+                    f"manuali. La fascia weekend resta")
+            if pending["kind"] == "cerca":
+                text += (" (la fascia del volo scelto non viene "
+                         "applicata)")
+            text += ". Nessuna manuale separata creata."
+            if note:
+                text += f"\n📝 {note}"
+            await query.edit_message_text(text)
+            return
+
+        # action == "separate": la gemella puo' anche essere
+        # sparita nel frattempo, la manuale scelta si crea comunque.
+        if pending["kind"] == "cerca":
+            windows = pending["windows"]
+            note, note_provided = None, False
+        else:
+            windows = (None, None, None, None)
+            note = pending.get("note")
+            note_provided = note is not None
+        outcome, search = _create_or_reactivate_manual(
+            session, origin=origin, destination=destination,
+            departure=departure, return_date=return_date,
+            windows=windows, note=note, note_provided=note_provided,
+            chat_id=chat_id)
+        if outcome == "reactivation_forbidden":
+            user_data["dup_choice"] = pending
+            await query.answer(
+                "La riattivazione della manuale eliminata è "
+                "disponibile solo nel gruppo configurato: puoi "
+                "promuovere l'automatica lì o annullare.",
+                show_alert=True)
+            return
+        if outcome == "already_active":
+            await query.answer("Manuale gemella già attiva.",
+                               show_alert=True)
+            await query.edit_message_text(
+                f"Questo volo era già monitorato "
+                f"(chiave {search.flight_key}): niente creato.")
+            return
+        session.commit()
+        flight_key = search.flight_key
+        twin_still_active = auto_still_twin
+        auto_key = auto.flight_key if auto is not None else None
+    finally:
+        session.close()
+
+    await query.answer("Manuale separata creata ✅"
+                       if outcome == "created"
+                       else "Manuale separata riattivata ✅")
+    verb = "attivato" if outcome == "created" else "riattivato"
+    text = (f"Monitoraggio manuale separato {verb} ({flight_key}): "
+            f"{origin} → {destination}, andata {departure:%d/%m/%Y}")
+    if return_date:
+        text += f", ritorno {return_date:%d/%m/%Y}"
+    if pending["kind"] == "cerca":
+        windows = pending["windows"]
+        text += (f"\nSegue la fascia del volo scelto "
+                 f"({windows[0]:02d}:00-{windows[1]:02d}:00 andata")
+        if windows[2] is not None:
+            text += f", {windows[2]:02d}:00-{windows[3]:02d}:00 ritorno"
+        text += ")."
+    else:
+        text += "\nMonitora tutti gli orari disponibili in quelle date."
+    if outcome == "reactivated":
+        text += "\nStorico precedente conservato."
+    if pending.get("note"):
+        text += f"\n📝 {pending['note']}"
+    if twin_still_active:
+        text += (f"\n⚠️ L'automatica gemella ({auto_key}) resta "
+                 f"attiva con la fascia weekend: due ricerche e due "
+                 f"topic, possibili alert doppi.")
+    await query.edit_message_text(text)
 
 
 ELIMINA_USAGE = "Uso: /elimina CHIAVE (es. /elimina PSACAG0491, la chiave è in /elenco)"
@@ -880,9 +1288,27 @@ def _modify_search(session, search: MonitoredSearch, changes: dict,
         search.note = changes.get("note")
     bump_lifecycle_revision(search)
     session.flush()
+    # Avviso non bloccante (decisione Alexander 2026-12-30): se le
+    # nuove date cadono su una gemella attiva dell'altro tipo
+    # (manuale spostata su un'automatica o promosso spostato su una
+    # manuale), la modifica si applica ma il messaggio di conferma
+    # segnala il duplicato. Nessuna pulizia automatica.
+    duplicate_twin = None
+    if dates_changed:
+        other_type = (MonitorType.MANUAL
+                      if search.monitor_type == MonitorType.AUTO_WEEKEND
+                      else MonitorType.AUTO_WEEKEND)
+        duplicate_twin = _find_twin(
+            session, search.origin, search.destination,
+            search.departure_date, search.return_date, other_type,
+            exclude_id=search.id)
     return {"dates_changed": dates_changed,
             "windows_changed": bool(changes["windows"]),
-            "note_changed": bool(changes.get("note_changed"))}
+            "note_changed": bool(changes.get("note_changed")),
+            "duplicate_twin_key": (duplicate_twin.flight_key
+                                   if duplicate_twin else None),
+            "duplicate_twin_type": (duplicate_twin.monitor_type
+                                    if duplicate_twin else None)}
 
 
 def _confirmation_keyboard(search: MonitoredSearch) -> InlineKeyboardMarkup:
@@ -1002,6 +1428,7 @@ async def modifica(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if summary["dates_changed"]:
             text += ("\nNuova baseline per gli alert dalle nuove date; "
                      "storico precedente conservato per le statistiche.")
+        text += _duplicate_twin_warning(summary)
     except Exception:
         session.rollback()
         logger.exception("Comando /modifica fallito")
@@ -1391,6 +1818,7 @@ async def _wizard_apply_modifica(query, context, state, changes):
         if summary["dates_changed"]:
             text += ("\nNuova baseline per gli alert dalle nuove date; "
                      "storico precedente conservato per le statistiche.")
+        text += _duplicate_twin_warning(summary)
     finally:
         session.close()
     _wizard_clear(context)
@@ -2148,6 +2576,8 @@ def build_application() -> Application:
         application.add_handler(CommandHandler(name, _COMMAND_HANDLERS[name]))
     application.add_handler(CallbackQueryHandler(gestisci_selezione, pattern=r"^sel\|"))
     application.add_handler(CallbackQueryHandler(gestisci_promozione, pattern=r"^promote\|"))
+    application.add_handler(CallbackQueryHandler(
+        gestisci_scelta_duplicato, pattern=r"^dup\|"))
     application.add_handler(CallbackQueryHandler(
         gestisci_pulsanti_elenco, pattern=r"^(mod|del|delok|delno)\|"))
     application.add_handler(CallbackQueryHandler(

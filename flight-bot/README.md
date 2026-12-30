@@ -64,6 +64,18 @@ confronti), il cambio sola fascia mantiene la continuità.
 Ricreare con `/monitora` la stessa configurazione di un monitoraggio
 eliminato riattiva la stessa riga (storico e limite giornaliero SerpApi
 conservati, fasce orarie azzerate come in una nuova creazione).
+Duplicati tra ricerche: se `/monitora` o la selezione di un volo da
+`/cerca` cadono su rotta e giorni già coperti da un'automatica attiva,
+niente viene creato finché non scegli con i pulsanti tra promuovere
+l'automatica (fascia weekend, anche rincari, stessa riga e storico) e
+creare una manuale separata (tutti gli orari da `/monitora`, fascia del
+volo scelto da `/cerca`); la scelta scade dopo 15 minuti e viene
+riverificata al tocco. `/modifica` che sposta un monitoraggio su date
+di una gemella attiva dell'altro tipo e la promozione con una manuale
+gemella già attiva avvisano nel messaggio di conferma senza bloccare:
+entrambe restano attive (fasce/topic diversi, possibili alert doppi),
+nessuna pulizia automatica dei duplicati esistenti e nessun gate alert
+tra ricerche gemelle.
 `/elimina`, `/modifica`, i loro pulsanti in `/elenco` e la riattivazione
 via `/monitora` sono disponibili solo nel gruppo configurato;
 `/elenco` e la creazione di un nuovo monitoraggio con `/monitora` non
