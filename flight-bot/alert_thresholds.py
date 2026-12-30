@@ -3,8 +3,9 @@ Soglie alert configurabili da Telegram (Fase 3, specifica Alexander
 2026-12-19).
 
 Default approvati da Alexander: calo 5%, rincaro 5%, calo forte
-cross-source 20%, prezzo obiettivo 50 euro. Le modifiche da /soglie
-sono persistenti su DB (tabella `alert_config`, una riga per chiave
+cross-source 20%, prezzo obiettivo 50 euro. Deduplicazione alert
+(2026-12-30): ripetizione 2% (isteresi sul livello gia' notificato,
+0 = gate disattivato). Le modifiche da /soglie sono persistenti su DB (tabella `alert_config`, una riga per chiave
 modificata; le chiavi senza riga usano i default qui sotto). Il reset
 cancella tutte le righe.
 
@@ -20,6 +21,7 @@ from models import AlertConfig
 KEY_DROP_PCT = "drop_pct"
 KEY_RISE_PCT = "rise_pct"
 KEY_CROSS_SOURCE_PCT = "cross_source_pct"
+KEY_REPEAT_PCT = "repeat_pct"
 KEY_TARGET_PRICE_EUR = "target_price_eur"
 
 # Alias accettati da /soglie -> chiave canonica.
@@ -31,6 +33,9 @@ KEY_ALIASES = {
     "cross-source": KEY_CROSS_SOURCE_PCT,
     "crosssource": KEY_CROSS_SOURCE_PCT,
     "forte": KEY_CROSS_SOURCE_PCT,
+    "ripetizione": KEY_REPEAT_PCT,
+    "dedup": KEY_REPEAT_PCT,
+    "isteresi": KEY_REPEAT_PCT,
     "obiettivo": KEY_TARGET_PRICE_EUR,
     "target": KEY_TARGET_PRICE_EUR,
     "prezzo": KEY_TARGET_PRICE_EUR,
@@ -40,6 +45,7 @@ LABELS = {
     KEY_DROP_PCT: "Calo",
     KEY_RISE_PCT: "Rincaro (solo manuali/promossi)",
     KEY_CROSS_SOURCE_PCT: "Calo forte cross-source",
+    KEY_REPEAT_PCT: "Ripetizione (isteresi deduplicazione, 0 = spenta)",
     KEY_TARGET_PRICE_EUR: "Prezzo obiettivo",
 }
 
@@ -50,6 +56,7 @@ _RANGES = {
     KEY_DROP_PCT: (0.0, 100.0, "%"),
     KEY_RISE_PCT: (0.0, 100.0, "%"),
     KEY_CROSS_SOURCE_PCT: (0.0, 100.0, "%"),
+    KEY_REPEAT_PCT: (0.0, 100.0, "%"),
     KEY_TARGET_PRICE_EUR: (0.0, 100000.0, "€"),
 }
 
@@ -61,6 +68,7 @@ class Thresholds:
     drop_pct: float = 5.0
     rise_pct: float = 5.0
     cross_source_pct: float = 20.0
+    repeat_pct: float = 2.0
     target_price_eur: float = 50.0
 
     def value_for(self, key: str) -> float:
@@ -160,7 +168,7 @@ def _format_value(key: str, value: float) -> str:
 def format_thresholds(thresholds: Thresholds) -> str:
     lines = ["🎯 Soglie alert attuali:"]
     for key in (KEY_DROP_PCT, KEY_RISE_PCT, KEY_CROSS_SOURCE_PCT,
-                KEY_TARGET_PRICE_EUR):
+                KEY_REPEAT_PCT, KEY_TARGET_PRICE_EUR):
         suffix = ""
         if thresholds.value_for(key) != DEFAULT_THRESHOLDS.value_for(key):
             suffix = (f" (default "

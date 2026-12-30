@@ -19,9 +19,19 @@ promosse escluse).
 
 Soglie alert (default, modificabili da Telegram con `/soglie`): calo 5%
 (stessa fonte), rincaro 5% (solo manuali/promossi), calo forte
-cross-source 20% (o minimo storico), prezzo obiettivo 50€ con alert
-immediato a prezzo <= obiettivo (anti-spam per livello: nuovo alert solo
-se scende ulteriormente, o dopo risalita sopra obiettivo e ridiscesa).
+cross-source 20% (o nuovo minimo storico materiale), prezzo obiettivo
+50€ con alert immediato a prezzo <= obiettivo (anti-spam per livello:
+nuovo alert solo se scende ulteriormente, o dopo risalita sopra
+obiettivo e ridiscesa). Deduplicazione: ordinario e cross-source
+condividono un livello già notificato per direzione (ribasso/rincaro);
+un nuovo alert parte solo se il prezzo migliora quel livello di almeno
+la percentuale di ripetizione (default 2%, `/soglie ripetizione 2`,
+0 = spenta) o se una rilevazione intermedia è rimbalzata di almeno il
+10% oltre il livello (riarmo, ciclo nuovo). L'alert obiettivo bypassa
+la deduplicazione ma fissa il livello di ribasso. Il livello si azzera
+con il cambio date (`/modifica`, nuova baseline) e alla riattivazione
+di un monitoraggio eliminato; le soppressioni sono loggate, senza
+messaggi Telegram.
 `/soglie` mostra la configurazione, `/soglie calo 7,5` / `/soglie
 obiettivo 45` la modificano, `/soglie reset` ripristina i default. Solo
 nel gruppo configurato; configurazione persistente su DB. Gli alert

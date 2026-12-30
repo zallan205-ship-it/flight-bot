@@ -86,6 +86,16 @@ class MonitoredSearch(Base):
     # (una conferma vecchia non elimina la configurazione nuova).
     # NULL legacy = 0. Colonna additive idempotente in db.init_db.
     lifecycle_revision = Column(Integer, nullable=True, default=0)
+    # Generazione dei soli reset di deduplicazione (review CodeRabbit
+    # PR #22): cresce solo quando il livello gia' notificato viene
+    # azzerato dalla riattivazione (/monitora, /cerca). Distingue quel
+    # reset dalle modifiche che conservano lo stato (nota, fascia,
+    # promozione/de-promozione), che avanzano lifecycle_revision ma
+    # non devono far perdere il livello di un alert in invio. Il
+    # cambio date e' coperto dal confronto su alert_baseline_reset_at.
+    # NULL legacy = 0. Colonna additive idempotente in db.init_db;
+    # in rollback puo' restare (il codice precedente la ignora).
+    dedup_reset_revision = Column(Integer, nullable=True, default=0)
     # Fascia esplicita scelta con /modifica su un promosso: la sync
     # automatica non deve sovrascriverla con la fascia /automatiche
     # (review CodeRabbit PR #21). Azzerata alla de-promozione.
@@ -174,6 +184,57 @@ class AlertSent(Base):
     alert_type = Column(String(16), nullable=True)
 
 
+# Direzioni del livello gia' notificato (deduplicazione alert,
+# decisione Alexander 2026-12-30): ribasso e rincaro hanno livelli
+# indipendenti, cosi' un alert di rincaro non frena un ribasso e
+# viceversa.
+DEDUP_DIRECTION_DROP = "drop"
+DEDUP_DIRECTION_RISE = "rise"
+
+
+class AlertDedupState(Base):
+    """Ultimo livello di prezzo gia' notificato, per ricerca e direzione.
+
+    Deduplicazione alert (PR1, decisione Alexander 2026-12-30): un
+    nuovo alert ordinario o cross-source nella stessa direzione parte
+    solo se il prezzo migliora il livello gia' segnalato di almeno la
+    percentuale di ripetizione (/soglie ripetizione, default 2%), o se
+    nel frattempo una rilevazione ha riarmato il livello (rimbalzo di
+    almeno il 10% oltre il livello). L'alert obiettivo bypassa il gate
+    ma fissa il livello di ribasso. Vedi alerts._dedup_gate_allows.
+
+    Tabella nuova creata da create_all: migrazione additive, nessuna
+    tabella esistente alterata. Rollback: drop della tabella E
+    rimozione della riga 'repeat_pct' da alert_config (il codice
+    precedente rifiuta le chiavi sconosciute e ogni valutazione alert
+    fallirebbe; review CodeRabbit PR #22). Non usare /soglie reset
+    per il rollback: cancellerebbe anche le altre soglie personalizzate.
+    baseline_reset_at e' la baseline con cui il livello e' stato
+    fissato: se la ricerca ha azzerato la baseline (/modifica con
+    cambio date) il livello viene ignorato. La riattivazione dopo
+    elimina (/monitora, /cerca) cancella le righe.
+    """
+    __tablename__ = "alert_dedup_state"
+
+    id = Column(Integer, primary_key=True)
+    search_id = Column(Integer, ForeignKey("monitored_search.id"),
+                       nullable=False)
+    direction = Column(String(8), nullable=False)
+    level_price = Column(Float, nullable=False)
+    price_snapshot_id = Column(Integer, ForeignKey("price_snapshot.id"),
+                               nullable=False)
+    baseline_reset_at = Column(DateTime, nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow,
+                        onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "search_id", "direction",
+            name="uq_alert_dedup_state_search_direction"
+        ),
+    )
+
+
 class SerpApiQuotaUsage(Base):
     """Contatore persistente richieste SerpApi per finestra (mese/ora).
 
@@ -227,6 +288,23 @@ def bump_lifecycle_revision(search: MonitoredSearch) -> int:
     return search.lifecycle_revision
 
 
+def dedup_reset_revision_of(search: MonitoredSearch) -> int:
+    """Generazione reset deduplicazione, 0 per le righe legacy."""
+    return getattr(search, "dedup_reset_revision", None) or 0
+
+
+def bump_dedup_reset_revision(search: MonitoredSearch) -> int:
+    """Segna un azzeramento del livello gia' notificato.
+
+    Da chiamare solo dove le righe AlertDedupState vengono cancellate
+    (riattivazione /monitora e /cerca), nella stessa transazione: un
+    alert in invio dalla vita precedente, al ritorno da Telegram,
+    vede la generazione cambiata e non riscrive il vecchio livello.
+    """
+    search.dedup_reset_revision = dedup_reset_revision_of(search) + 1
+    return search.dedup_reset_revision
+
+
 class AutoRouteConfig(Base):
     """Configurazione persistente delle tratte automatiche (Fase 3).
 
@@ -261,7 +339,7 @@ class AlertConfig(Base):
     """Soglie alert configurabili da Telegram (Fase 3).
 
     Una riga per chiave modificata da /soglie (drop_pct, rise_pct,
-    cross_source_pct, target_price_eur); le chiavi senza riga usano i
+    cross_source_pct, repeat_pct, target_price_eur); le chiavi senza riga usano i
     default in alert_thresholds.py, il reset cancella tutte le righe.
     Tabella nuova creata da create_all: migrazione additive, nessuna
     tabella esistente alterata.

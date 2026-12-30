@@ -26,13 +26,14 @@ import alerts
 import bot
 import db
 from alert_thresholds import (
-    DEFAULT_THRESHOLDS, KEY_CROSS_SOURCE_PCT, KEY_DROP_PCT, KEY_RISE_PCT,
-    KEY_TARGET_PRICE_EUR, Thresholds,
+    DEFAULT_THRESHOLDS, KEY_CROSS_SOURCE_PCT, KEY_DROP_PCT, KEY_REPEAT_PCT,
+    KEY_RISE_PCT, KEY_TARGET_PRICE_EUR, Thresholds,
     format_thresholds, load_thresholds, parse_value, reset_thresholds,
     save_threshold,
 )
 from models import (
-    ALERT_TYPE_ORDINARY, ALERT_TYPE_TARGET, AlertConfig, AlertSent, Base,
+    ALERT_TYPE_ORDINARY, ALERT_TYPE_TARGET, DEDUP_DIRECTION_DROP,
+    AlertConfig, AlertDedupState, AlertSent, Base,
     MonitoredSearch, MonitorType, PriceSnapshot,
 )
 
@@ -90,8 +91,11 @@ def test_defaults_are_alexander_values(session):
     thresholds = load_thresholds(session)
     assert thresholds == Thresholds(drop_pct=5.0, rise_pct=5.0,
                                     cross_source_pct=20.0,
+                                    repeat_pct=2.0,
                                     target_price_eur=50.0)
     assert "obiettivo" in format_thresholds(thresholds).lower()
+    assert "Ripetizione" in format_thresholds(thresholds)
+    assert "2%" in format_thresholds(thresholds)
 
 
 def test_save_and_reset_thresholds(session):
@@ -140,7 +144,8 @@ def test_save_threshold_validation(session, key, value):
     assert session.query(AlertConfig).count() == 0
 
 
-@pytest.mark.parametrize("key", [KEY_DROP_PCT, KEY_RISE_PCT, KEY_CROSS_SOURCE_PCT])
+@pytest.mark.parametrize("key", [KEY_DROP_PCT, KEY_RISE_PCT,
+                                 KEY_CROSS_SOURCE_PCT, KEY_REPEAT_PCT])
 def test_zero_percentage_threshold_is_valid(session, key):
     # Spec 0-100 inclusivo: 0% = alert a qualsiasi variazione nella
     # direzione giusta; solo il prezzo obiettivo deve essere > 0.
@@ -318,6 +323,9 @@ class _FakeQuery:
     async def edit_message_reply_markup(self, reply_markup=None):
         self.markup_edits.append(reply_markup)
 
+    async def edit_message_text(self, text, **kwargs):
+        self.message.replies.append(text)
+
 
 def _run_promote(session, search_id, chat_id=1):
     query = _FakeQuery(f"promote|{search_id}")
@@ -463,3 +471,80 @@ def test_soglie_reset_clears_invalid_db_row(session):
     replies = _run_soglie(session, ["reset"])
     assert "ripristinate ai default" in replies[0]
     assert load_thresholds(session) == DEFAULT_THRESHOLDS
+
+
+# ------------------------------------------- /soglie ripetizione (dedup)
+
+def test_soglie_ripetizione_show_change_alias_reset(session):
+    replies = _run_soglie(session, [])
+    assert "Ripetizione" in replies[0]
+    assert "/soglie ripetizione 2" in replies[0]
+
+    replies = _run_soglie(session, ["ripetizione", "0"])
+    assert "aggiornata" in replies[0]
+    assert load_thresholds(session).repeat_pct == 0
+
+    for alias in ("dedup", "isteresi"):
+        replies = _run_soglie(session, [alias, "3,5"])
+        assert "aggiornata" in replies[0]
+        assert load_thresholds(session).repeat_pct == 3.5
+
+    replies = _run_soglie(session, ["reset"])
+    assert "ripristinate ai default" in replies[0]
+    assert load_thresholds(session) == DEFAULT_THRESHOLDS
+    assert load_thresholds(session).repeat_pct == 2.0
+
+
+@pytest.mark.parametrize("args,fragment", [
+    (["ripetizione", "-1"], "almeno"),
+    (["ripetizione", "101"], "al massimo"),
+    (["ripetizione", "abc"], "Valore non valido"),
+])
+def test_soglie_ripetizione_validation(session, args, fragment):
+    replies = _run_soglie(session, args)
+    assert fragment in replies[0]
+    assert load_thresholds(session) == DEFAULT_THRESHOLDS
+
+
+def _seed_dedup_state(session, search):
+    snap = add_snapshot(session, search, "ryanair", 94.0, hours_ago=6)
+    session.add(AlertDedupState(
+        search_id=search.id, direction=DEDUP_DIRECTION_DROP,
+        level_price=94.0, price_snapshot_id=snap.id))
+    session.commit()
+
+
+def test_reactivation_via_monitora_clears_dedup_state(session):
+    # Riattivazione dopo elimina: il livello della vita precedente
+    # non deve frenare il primo alert (decisione 2026-12-30).
+    search = make_search(session, active=False)
+    _seed_dedup_state(session, search)
+    message = _FakeMessage()
+    update = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=1), message=message)
+    context = SimpleNamespace(
+        args=["PSA", "CAG", "06-02-2027", "07-02-2027"])
+    Session = sessionmaker(bind=session.get_bind(), expire_on_commit=False)
+    with patch.object(bot, "SessionLocal", Session):
+        asyncio.run(bot.monitora(update, context))
+    session.refresh(search)
+    assert search.active is True
+    assert "riattivato" in message.replies[0]
+    assert session.query(AlertDedupState).count() == 0
+    assert search.dedup_reset_revision == 1
+
+
+def test_reactivation_via_cerca_clears_dedup_state(session):
+    search = make_search(session, active=False)
+    _seed_dedup_state(session, search)
+    query = _FakeQuery("sel|PSA|CAG|20270206|10:00|20270207|11:00")
+    update = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=1), callback_query=query)
+    Session = sessionmaker(bind=session.get_bind(), expire_on_commit=False)
+    with patch.object(bot, "SessionLocal", Session):
+        asyncio.run(bot.gestisci_selezione(update, SimpleNamespace()))
+    session.refresh(search)
+    assert search.active is True
+    assert "riattivato" in query.message.replies[0]
+    assert session.query(AlertDedupState).count() == 0
+    assert search.dedup_reset_revision == 1

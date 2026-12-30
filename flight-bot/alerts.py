@@ -1,5 +1,6 @@
 import asyncio
 import html
+import logging
 from contextlib import asynccontextmanager
 from datetime import datetime
 
@@ -13,10 +14,14 @@ from models import (
     ALERT_TYPE_CROSS_SOURCE,
     ALERT_TYPE_ORDINARY,
     ALERT_TYPE_TARGET,
+    DEDUP_DIRECTION_DROP,
+    DEDUP_DIRECTION_RISE,
+    AlertDedupState,
     AlertSent,
     MonitoredSearch,
     MonitorType,
     PriceSnapshot,
+    dedup_reset_revision_of,
 )
 from calibration import get_optimal_window
 from baseline import get_baseline, PriceTier
@@ -32,6 +37,19 @@ _THRESHOLD_EPSILON = 1e-9
 
 def _epsilon(threshold_pct: float) -> float:
     return min(_THRESHOLD_EPSILON, threshold_pct / 2)
+
+
+logger = logging.getLogger("flight_bot.alerts")
+
+# Riarmo del livello gia' notificato (deduplicazione alert, decisione
+# Alexander 2026-12-30): se dopo l'alert una rilevazione si allontana
+# dal livello di almeno il 10% nella direzione opposta, il ciclo e'
+# nuovo e il prossimo candidato nella direzione originale passa anche
+# sopra (ribasso) o sotto (rincaro) il vecchio livello. Fisso in
+# codice, non configurabile da /soglie: un solo knob nuovo
+# (ripetizione). Nei dati reali il 15% sopprimeva cicli veri, il 5%
+# quasi non frena nulla (audit 2026-12-30).
+DEDUP_REARM_PCT = 10.0
 
 SOURCE_LABELS = {
     "google_flights": "Google Flights",
@@ -131,11 +149,16 @@ async def maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
                 and new_snapshot.scraped_at is not None
                 and new_snapshot.scraped_at <= baseline_reset_at):
             return
-        await _maybe_send_alert(session, bot, search, new_snapshot)
+        await _maybe_send_alert(
+            session, bot, search, new_snapshot,
+            dedup_reset_revision=dedup_reset_revision_of(search),
+            baseline_reset_at=baseline_reset_at)
 
 
 async def _maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
-                            new_snapshot: PriceSnapshot) -> None:
+                            new_snapshot: PriceSnapshot,
+                            dedup_reset_revision: int,
+                            baseline_reset_at: datetime | None) -> None:
     """
     Da chiamare subito dopo aver salvato un nuovo PriceSnapshot.
 
@@ -174,6 +197,17 @@ async def _maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
     oppure se nel frattempo è risalito sopra l'obiettivo e ridiscende
     (vedi _target_alert_allowed). Se l'alert obiettivo è soppresso
     dall'anti-spam, la valutazione ordinaria/cross-source prosegue.
+
+    Deduplicazione (decisione Alexander 2026-12-30): ordinario e
+    cross-source condividono un livello gia' notificato per direzione
+    (tabella alert_dedup_state). Un candidato passa solo se migliora
+    il livello di almeno la percentuale di ripetizione (/soglie
+    ripetizione, default 2%, 0 = gate spento) o se una rilevazione
+    intermedia ha riarmato il livello (rimbalzo >= 10% oltre il
+    livello, vedi _dedup_gate_allows). L'obiettivo bypassa il gate ma
+    fissa il livello di ribasso. Il ramo cross-source "nuovo minimo
+    storico" richiede la stessa materialita' della ripetizione
+    rispetto al minimo precedente; il ramo calo forte e' invariato.
     """
     # Nuova baseline dopo cambio date (/modifica, decisione Alexander
     # 2026-12-29): solo le rilevazioni successive all'azzeramento sono
@@ -222,7 +256,8 @@ async def _maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
                 last.source if last is not None
                 and last.source != new_snapshot.source else None),
             alert_type=ALERT_TYPE_TARGET,
-            target_price=thresholds.target_price_eur)
+            target_price=thresholds.target_price_eur,
+            dedup_reset_revision=dedup_reset_revision, baseline_reset_at=baseline_reset_at)
         return
 
     if not previous_snapshots:
@@ -236,12 +271,22 @@ async def _maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
     if same_source is not None and same_source.price_eur > 0:
         change_pct = (new_snapshot.price_eur - same_source.price_eur) / same_source.price_eur * 100
         if change_pct < 0 and change_pct <= -thresholds.drop_pct + _epsilon(thresholds.drop_pct):
-            await _send_alert(session, bot, search, new_snapshot,
-                              same_source.price_eur, change_pct, is_drop=True)
+            if _dedup_gate_allows(session, search, new_snapshot,
+                                  DEDUP_DIRECTION_DROP,
+                                  thresholds.repeat_pct):
+                await _send_alert(session, bot, search, new_snapshot,
+                                  same_source.price_eur, change_pct,
+                                  is_drop=True,
+                                  dedup_reset_revision=dedup_reset_revision, baseline_reset_at=baseline_reset_at)
             return
         if change_pct > 0 and change_pct >= thresholds.rise_pct - _epsilon(thresholds.rise_pct) and full_monitoring:
-            await _send_alert(session, bot, search, new_snapshot,
-                              same_source.price_eur, change_pct, is_drop=False)
+            if _dedup_gate_allows(session, search, new_snapshot,
+                                  DEDUP_DIRECTION_RISE,
+                                  thresholds.repeat_pct):
+                await _send_alert(session, bot, search, new_snapshot,
+                                  same_source.price_eur, change_pct,
+                                  is_drop=False,
+                                  dedup_reset_revision=dedup_reset_revision, baseline_reset_at=baseline_reset_at)
             return
 
     # Eccezione cross-source: solo ribassi forti da una fonte diversa
@@ -252,7 +297,18 @@ async def _maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
 
     change_pct = (new_snapshot.price_eur - last.price_eur) / last.price_eur * 100
     is_strong_drop = change_pct < 0 and change_pct <= -thresholds.cross_source_pct + _epsilon(thresholds.cross_source_pct)
-    is_historic_low = new_snapshot.price_eur < min(s.price_eur for s in previous_snapshots)
+    # Nuovo minimo storico solo se materiale: almeno la percentuale di
+    # ripetizione sotto il minimo precedente, altrimenti un cambio
+    # fonte da un centesimo genererebbe un alert quasi duplicato
+    # (decisione Alexander 2026-12-30). Con ripetizione 0 resta il
+    # minimo stretto di prima. Il ramo calo forte e' invariato.
+    historic_min = min(s.price_eur for s in previous_snapshots)
+    is_historic_low = (
+        new_snapshot.price_eur < historic_min
+        and _at_or_beyond(
+            new_snapshot.price_eur,
+            historic_min * (1 - thresholds.repeat_pct / 100),
+            is_drop=True))
     if not (is_strong_drop or is_historic_low):
         return
 
@@ -260,9 +316,152 @@ async def _maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
     if last_cross_price is not None and last_cross_price <= new_snapshot.price_eur:
         return  # già segnalato un calo cross-source a un prezzo uguale o inferiore
 
+    if not _dedup_gate_allows(session, search, new_snapshot,
+                              DEDUP_DIRECTION_DROP, thresholds.repeat_pct):
+        return
+
     await _send_alert(session, bot, search, new_snapshot, last.price_eur,
                       change_pct, is_drop=True, previous_source=last.source,
-                      alert_type=ALERT_TYPE_CROSS_SOURCE)
+                      alert_type=ALERT_TYPE_CROSS_SOURCE,
+                      dedup_reset_revision=dedup_reset_revision, baseline_reset_at=baseline_reset_at)
+
+
+def _at_or_beyond(price: float, bound: float, is_drop: bool) -> bool:
+    """price ha raggiunto/superato bound nella direzione dell'alert.
+
+    Tolleranza relativa 1e-9 per i confini esatti in virgola mobile
+    (es. livello 94 con ripetizione 2%: bound 92.12).
+    """
+    tolerance = abs(bound) * 1e-9
+    if is_drop:
+        return price <= bound + tolerance
+    return price >= bound - tolerance
+
+
+def _dedup_state(session: Session, search: MonitoredSearch,
+                 direction: str):
+    """(stato, snapshot che ha fissato il livello) o None."""
+    return session.execute(
+        select(AlertDedupState, PriceSnapshot)
+        .join(PriceSnapshot,
+              AlertDedupState.price_snapshot_id == PriceSnapshot.id)
+        .where(
+            AlertDedupState.search_id == search.id,
+            AlertDedupState.direction == direction,
+        )
+    ).first()
+
+
+def _dedup_gate_allows(session: Session, search: MonitoredSearch,
+                       new_snapshot: PriceSnapshot, direction: str,
+                       repeat_pct: float) -> bool:
+    """
+    Gate di deduplicazione sul livello gia' notificato (2026-12-30).
+
+    Passa se: ripetizione 0 (gate spento, comportamento precedente),
+    nessun livello per questa direzione, livello fissato in un'era di
+    baseline precedente (cambio date: azzerato), prezzo migliorato di
+    almeno repeat_pct oltre il livello, oppure riarmo: tra lo
+    snapshot che ha fissato il livello e il candidato esiste una
+    rilevazione (qualsiasi fonte) allontanatasi dal livello di almeno
+    DEDUP_REARM_PCT nella direzione opposta (ciclo nuovo, il livello
+    si aggiornera' al nuovo prezzo anche se peggiore del vecchio).
+    Altrimenti sopprime e logga a livello info (nessun Telegram).
+    Gli alert precedenti all'introduzione dello stato non fissano il
+    livello: al primo candidato dopo il deploy il gate e' aperto.
+    """
+    if repeat_pct <= 0:
+        return True
+    found = _dedup_state(session, search, direction)
+    if found is None:
+        return True
+    state, level_snapshot = found
+    baseline_reset_at = getattr(search, "alert_baseline_reset_at", None)
+    if state.baseline_reset_at != baseline_reset_at:
+        return True
+    level = state.level_price
+    if level <= 0:
+        return True
+    is_drop = direction == DEDUP_DIRECTION_DROP
+    if is_drop:
+        material_bound = level * (1 - repeat_pct / 100)
+        rearm_bound = level * (1 + DEDUP_REARM_PCT / 100)
+        rearmed_price = PriceSnapshot.price_eur >= rearm_bound \
+            - abs(rearm_bound) * 1e-9
+    else:
+        material_bound = level * (1 + repeat_pct / 100)
+        rearm_bound = level * (1 - DEDUP_REARM_PCT / 100)
+        rearmed_price = PriceSnapshot.price_eur <= rearm_bound \
+            + abs(rearm_bound) * 1e-9
+    if _at_or_beyond(new_snapshot.price_eur, material_bound, is_drop):
+        return True
+    rearmed = session.execute(
+        select(PriceSnapshot.id)
+        .where(
+            PriceSnapshot.search_id == search.id,
+            rearmed_price,
+            or_(
+                PriceSnapshot.scraped_at > level_snapshot.scraped_at,
+                and_(
+                    PriceSnapshot.scraped_at == level_snapshot.scraped_at,
+                    PriceSnapshot.id > level_snapshot.id,
+                ),
+            ),
+            or_(
+                PriceSnapshot.scraped_at < new_snapshot.scraped_at,
+                and_(
+                    PriceSnapshot.scraped_at == new_snapshot.scraped_at,
+                    PriceSnapshot.id < new_snapshot.id,
+                ),
+            ),
+        )
+        .limit(1)
+    ).first()
+    if rearmed is not None:
+        return True
+    logger.info(
+        "Alert soppresso da deduplicazione: search_id=%s direzione=%s "
+        "prezzo=%.2f livello_gia_notificato=%.2f ripetizione=%.2f%%",
+        search.id, direction, new_snapshot.price_eur, level, repeat_pct)
+    return False
+
+
+def _record_dedup_level(session: Session, search: MonitoredSearch,
+                        snapshot: PriceSnapshot, is_drop: bool,
+                        baseline_reset_at: datetime | None = None) -> None:
+    """Fissa il livello gia' notificato (senza commit: lo fa _send_alert).
+
+    Una valutazione ritardata su uno snapshot precedente a quello che
+    ha fissato il livello corrente non fa regredire l'ancora, a meno
+    che il suo prezzo non sia piu' estremo nella direzione dell'alert
+    (livello migliore: si conserva quello).
+    """
+    direction = DEDUP_DIRECTION_DROP if is_drop else DEDUP_DIRECTION_RISE
+    # Baseline catturata a inizio valutazione, non riletta dalla riga:
+    # se /modifica ha cambiato le date durante l'invio, _send_alert
+    # salta gia' la scrittura; qui il livello resta comunque ancorato
+    # all'era in cui l'alert e' stato valutato.
+    found = _dedup_state(session, search, direction)
+    if found is None:
+        session.add(AlertDedupState(
+            search_id=search.id, direction=direction,
+            level_price=snapshot.price_eur,
+            price_snapshot_id=snapshot.id,
+            baseline_reset_at=baseline_reset_at))
+        return
+    state, level_snapshot = found
+    if state.baseline_reset_at == baseline_reset_at \
+            and snapshot.scraped_at is not None \
+            and level_snapshot.scraped_at is not None \
+            and (level_snapshot.scraped_at, level_snapshot.id) \
+            > (snapshot.scraped_at, snapshot.id):
+        more_extreme = snapshot.price_eur < state.level_price if is_drop \
+            else snapshot.price_eur > state.level_price
+        if not more_extreme:
+            return
+    state.level_price = snapshot.price_eur
+    state.price_snapshot_id = snapshot.id
+    state.baseline_reset_at = baseline_reset_at
 
 
 def _target_alert_allowed(session: Session, search: MonitoredSearch,
@@ -387,7 +586,9 @@ async def _send_alert(session: Session, bot: Bot, search: MonitoredSearch,
                        change_pct: float | None, is_drop: bool,
                        previous_source: str | None = None,
                        alert_type: str = ALERT_TYPE_ORDINARY,
-                       target_price: float | None = None) -> None:
+                       target_price: float | None = None,
+                       dedup_reset_revision: int | None = None,
+                       baseline_reset_at: datetime | None = None) -> None:
     message = _build_alert_message(session, search, snapshot, previous_price,
                                    change_pct, is_drop, previous_source,
                                    target_price)
@@ -400,8 +601,53 @@ async def _send_alert(session: Session, bot: Bot, search: MonitoredSearch,
         reply_markup=_promote_markup(search),
     )
 
+    # Riverifica dei soli reset di deduplicazione nella stessa
+    # transazione della scrittura del livello (review CodeRabbit
+    # PR #22): mentre si attendeva Telegram, /elimina + riattivazione
+    # (/monitora o /cerca) possono aver azzerato il livello, oppure
+    # /modifica con cambio date puo' aver azzerato la baseline. Il
+    # SELECT ... FOR UPDATE sulla riga della ricerca serializza con
+    # quegli handler (che aggiornano la stessa riga): o il reset ha
+    # gia' committato e generazione/baseline diverse fanno saltare la
+    # scrittura del livello della vita precedente, o attende questo
+    # commit e poi cancella/ignora il livello appena scritto. Le
+    # modifiche che conservano lo stato (nota, fascia, promozione/
+    # de-promozione) avanzano solo lifecycle_revision e NON fanno
+    # perdere il livello. L'AlertSent si registra comunque: il
+    # messaggio e' stato inviato davvero.
+    dedup_reset = False
+    if dedup_reset_revision is None:
+        baseline_reset_at = getattr(search, "alert_baseline_reset_at", None)
+    else:
+        current = session.execute(
+            select(MonitoredSearch)
+            .where(MonitoredSearch.id == search.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        dedup_reset = (
+            current is None
+            or dedup_reset_revision_of(current) != dedup_reset_revision
+            or getattr(current, "alert_baseline_reset_at", None)
+            != baseline_reset_at)
+        if dedup_reset:
+            logger.info(
+                "Livello deduplicazione non fissato: reset durante "
+                "l'invio (search_id=%s)", search.id)
+
     session.add(AlertSent(search_id=search.id, price_snapshot_id=snapshot.id,
                           alert_type=alert_type))
+    # Livello gia' notificato aggiornato nella stessa transazione
+    # dell'AlertSent, sotto il lock advisory per-ricerca: se l'invio
+    # Telegram sopra fallisce, nessuna delle due righe viene scritta
+    # e il livello non viene consumato. Vale anche per l'obiettivo
+    # (bypassa il gate ma fissa il livello) e con ripetizione 0 (il
+    # livello resta allineato all'ultimo alert se il gate viene
+    # riacceso). Resta il caveat noto: invio riuscito ma commit
+    # fallito puo' produrre un duplicato.
+    if not dedup_reset:
+        _record_dedup_level(session, search, snapshot, is_drop,
+                            baseline_reset_at=baseline_reset_at)
     session.commit()
 
 
