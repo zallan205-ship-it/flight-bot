@@ -37,10 +37,12 @@ Comandi Telegram per la gestione dei monitoraggi.
 
   /soglie
       Mostra le soglie alert (calo, rincaro, calo forte cross-source,
-      prezzo obiettivo). Con argomenti le modifica, es.
+      ripetizione deduplicazione, prezzo obiettivo). Con argomenti le
+      modifica, es.
       /soglie calo 5
+      /soglie ripetizione 2  (0 = deduplicazione spenta)
       /soglie obiettivo 50
-      /soglie reset  (ripristina i default 5/5/20/50)
+      /soglie reset  (ripristina i default 5/5/20/2/50)
       Solo nel gruppo configurato (TELEGRAM_CHAT_ID).
 
   /statistiche
@@ -77,7 +79,7 @@ from alert_thresholds import (
 from db import SessionLocal
 from history import MIN_HISTORY_SAMPLES, route_statistics
 from models import (
-    MonitoredSearch, MonitorType, build_flight_key,
+    AlertDedupState, MonitoredSearch, MonitorType, build_flight_key,
     bump_lifecycle_revision, lifecycle_revision_of,
 )
 from calibration import _find_red_period
@@ -245,6 +247,11 @@ async def monitora(update: Update, context: ContextTypes.DEFAULT_TYPE):
             existing.earliest_return_minute = None
             existing.latest_return_minute = None
             bump_lifecycle_revision(existing)
+            # Riattivazione = nuova vita: il livello gia' notificato
+            # della vita precedente non deve frenare il primo alert
+            # (deduplicazione, decisione Alexander 2026-12-30).
+            session.query(AlertDedupState).filter_by(
+                search_id=existing.id).delete()
             if note is not None:
                 existing.note = note
             session.commit()
@@ -593,6 +600,10 @@ async def gestisci_selezione(update: Update, context: ContextTypes.DEFAULT_TYPE)
             existing.earliest_return_minute = None
             existing.latest_return_minute = None
             bump_lifecycle_revision(existing)
+            # Come /monitora: riattivazione azzera il livello gia'
+            # notificato della vita precedente.
+            session.query(AlertDedupState).filter_by(
+                search_id=existing.id).delete()
             session.commit()
             await query.edit_message_text(
                 f"Monitoraggio riattivato ({existing.flight_key}): "
@@ -1915,6 +1926,9 @@ SOGLIE_USAGE = (
     "/soglie calo 5 — soglia ribasso % (default 5)\n"
     "/soglie rincaro 5 — soglia rincaro % solo manuali/promossi (default 5)\n"
     "/soglie cross 20 — calo forte da altra fonte % (default 20)\n"
+    "/soglie ripetizione 2 — isteresi deduplicazione %: nuovo alert solo "
+    "se il prezzo migliora il livello già notificato di almeno questa "
+    "percentuale, o dopo un rimbalzo del 10% (default 2, 0 = spenta)\n"
     "/soglie obiettivo 50 — alert immediato a prezzo <= obiettivo € (default 50)\n"
     "/soglie reset — ripristina i default\n"
     "Valori con virgola ammessi, es. /soglie calo 7,5"
@@ -1970,7 +1984,7 @@ async def soglie(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if key is None:
             await update.message.reply_text(
                 f"⚠️ Soglia non valida: '{args[0]}'. "
-                f"Usa: calo, rincaro, cross, obiettivo.\n\n{SOGLIE_USAGE}")
+                f"Usa: calo, rincaro, cross, ripetizione, obiettivo.\n\n{SOGLIE_USAGE}")
             return
 
         try:

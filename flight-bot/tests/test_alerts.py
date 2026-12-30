@@ -20,9 +20,15 @@ for _name, _value in {
 
 import alerts  # noqa: E402
 import db  # noqa: E402
+from alert_thresholds import (  # noqa: E402
+    KEY_REPEAT_PCT, load_thresholds, save_threshold,
+)
 from models import (  # noqa: E402
     ALERT_TYPE_CROSS_SOURCE,
     ALERT_TYPE_ORDINARY,
+    DEDUP_DIRECTION_DROP,
+    DEDUP_DIRECTION_RISE,
+    AlertDedupState,
     AlertSent,
     Base,
     MonitoredSearch,
@@ -293,12 +299,18 @@ def test_cross_source_level_survives_promotion(session):
 
     search.full_monitoring = True
     session.commit()
+    # Deduplicazione (2026-12-30): il calo ordinario Google 120 -> 110
+    # e' sopra il livello gia' notificato cross-source (80) senza un
+    # rimbalzo intermedio di riarmo, quindi viene soppresso.
     ordinary = add_snapshot(session, search, "google_flights", 110.0, hours_ago=6)
-    sent_text(run_alert(session, search, ordinary))
+    run_alert(session, search, ordinary).send_message.assert_not_awaited()
 
+    # Il livello cross-source sopravvive alla promozione: Ryanair 82
+    # (calo forte vs Google 110, gate riarmato dalla rilevazione a
+    # 110) resta soppresso dall'anti-spam cross-source a 80.
     snap = add_snapshot(session, search, "ryanair", 82.0, hours_ago=0)
     run_alert(session, search, snap).send_message.assert_not_awaited()
-    assert session.query(AlertSent).count() == 2
+    assert session.query(AlertSent).count() == 1
 
 
 def test_legacy_alert_without_cross_source_eligibility_does_not_suppress(session):
@@ -540,3 +552,256 @@ def test_search_alert_lock_invalidates_connection_when_unlock_raises(monkeypatch
         asyncio.run(scenario())
     assert connection.invalidated
     assert connection.closed
+
+
+# ------------------------------------------------ deduplicazione alert
+# Livello gia' notificato condiviso per direzione, isteresi
+# (ripetizione, default 2%) e riarmo 10%: decisione Alexander
+# 2026-12-30, audit-dedup-alert-2026-12-30.md. Tutto simulato.
+
+
+def dedup_level(session, search, direction=DEDUP_DIRECTION_DROP):
+    state = session.query(AlertDedupState).filter_by(
+        search_id=search.id, direction=direction).first()
+    return state.level_price if state is not None else None
+
+
+def test_dedup_oscillation_suppressed_then_material_drop_alerts(session, caplog):
+    search = make_search(session, MonitorType.AUTO_WEEKEND)
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=15)
+    drop = add_snapshot(session, search, "ryanair", 94.0, hours_ago=12)
+    sent_text(run_alert(session, search, drop))
+    assert dedup_level(session, search) == 94.0
+
+    add_snapshot(session, search, "ryanair", 98.0, hours_ago=9)
+    # -5,1% stessa fonte, ma 93 e' sopra 94 x 0,98 = 92,12 e il
+    # rimbalzo a 98 non riarma (serve >= 103,4): soppresso, nessun
+    # AlertSent, livello invariato, soppressione loggata.
+    again = add_snapshot(session, search, "ryanair", 93.0, hours_ago=6)
+    with caplog.at_level("INFO", logger="flight_bot.alerts"):
+        run_alert(session, search, again).send_message.assert_not_awaited()
+    assert "soppresso da deduplicazione" in caplog.text
+    assert session.query(AlertSent).count() == 1
+    assert dedup_level(session, search) == 94.0
+
+    add_snapshot(session, search, "ryanair", 98.0, hours_ago=3)
+    material = add_snapshot(session, search, "ryanair", 92.0, hours_ago=0)
+    sent_text(run_alert(session, search, material))
+    assert dedup_level(session, search) == 92.0
+    assert session.query(AlertSent).count() == 2
+
+
+def test_dedup_exact_repeat_boundary_alerts(session):
+    # Confine esatto 2%: livello 100, candidato 98 = 100 x 0,98.
+    search = make_search(session, MonitorType.AUTO_WEEKEND)
+    add_snapshot(session, search, "ryanair", 110.0, hours_ago=9)
+    drop = add_snapshot(session, search, "ryanair", 100.0, hours_ago=6)
+    sent_text(run_alert(session, search, drop))
+    add_snapshot(session, search, "ryanair", 104.0, hours_ago=3)
+    exact = add_snapshot(session, search, "ryanair", 98.0, hours_ago=0)
+    sent_text(run_alert(session, search, exact))
+    assert dedup_level(session, search) == 98.0
+
+
+def test_dedup_rearm_drop_alerts_above_old_level(session):
+    # Rimbalzo vero (>= livello x 1,10) e nuova discesa: ciclo nuovo,
+    # alert anche sopra il vecchio livello, che si aggiorna.
+    search = make_search(session, MonitorType.AUTO_WEEKEND)
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=12)
+    drop = add_snapshot(session, search, "ryanair", 94.0, hours_ago=9)
+    sent_text(run_alert(session, search, drop))
+    add_snapshot(session, search, "ryanair", 105.0, hours_ago=6)
+    again = add_snapshot(session, search, "ryanair", 99.0, hours_ago=0)
+    sent_text(run_alert(session, search, again))
+    assert dedup_level(session, search) == 99.0
+
+
+def test_dedup_cross_source_level_suppresses_ordinary(session):
+    # Gap 2: cross-source a 79, poi ordinario stessa fonte a 94:
+    # Alexander sa gia' di un prezzo a 79, niente secondo alert.
+    search = make_search(session, MonitorType.AUTO_WEEKEND)
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=12)
+    cross = add_snapshot(session, search, "google_flights", 79.0, hours_ago=9)
+    sent_text(run_alert(session, search, cross))
+    ordinary = add_snapshot(session, search, "ryanair", 94.0, hours_ago=6)
+    run_alert(session, search, ordinary).send_message.assert_not_awaited()
+    # Miglioramento materiale sotto il livello: alert.
+    material = add_snapshot(session, search, "ryanair", 77.0, hours_ago=0)
+    sent_text(run_alert(session, search, material))
+    assert dedup_level(session, search) == 77.0
+    assert session.query(AlertSent).count() == 2
+
+
+def test_dedup_ordinary_level_suppresses_trivial_cross_then_material(session):
+    search = make_search(session, MonitorType.AUTO_WEEKEND)
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=12)
+    drop = add_snapshot(session, search, "ryanair", 94.0, hours_ago=9)
+    sent_text(run_alert(session, search, drop))
+    # Nuovo minimo storico ma entro il 2% dal livello/minimo: niente.
+    trivial = add_snapshot(session, search, "google_flights", 93.0, hours_ago=6)
+    run_alert(session, search, trivial).send_message.assert_not_awaited()
+    # Calo materiale da altra fonte: alert cross-source.
+    material = add_snapshot(session, search, "serpapi", 79.0, hours_ago=0)
+    text = sent_text(run_alert(session, search, material))
+    assert "Cambio fonte" in text
+    assert dedup_level(session, search) == 79.0
+
+
+def test_cross_historic_low_requires_materiality(session):
+    # Primo cambio fonte con minimo quasi uguale: niente alert da
+    # un centesimo (prima del fix 99,5 dopo 100 alertiva).
+    search = make_search(session, MonitorType.AUTO_WEEKEND)
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=6)
+    snap = add_snapshot(session, search, "google_flights", 99.5, hours_ago=0)
+    run_alert(session, search, snap).send_message.assert_not_awaited()
+    assert session.query(AlertSent).count() == 0
+
+
+def test_cross_strong_drop_unchanged_despite_immaterial_historic_low(session):
+    # Il ramo calo forte resta com'e': -23% sull'ultima rilevazione
+    # alertisce anche se il nuovo minimo e' entro il 2% dal precedente.
+    search = make_search(session, MonitorType.AUTO_WEEKEND)
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=9)
+    add_snapshot(session, search, "ryanair", 130.0, hours_ago=6)
+    snap = add_snapshot(session, search, "google_flights", 99.0, hours_ago=0)
+    text = sent_text(run_alert(session, search, snap))
+    assert "Cambio fonte" in text
+
+
+def test_cross_historic_low_materiality_off_with_repeat_zero(session):
+    # Ripetizione 0: minimo storico stretto come prima del fix.
+    save_threshold(session, load_thresholds(session), KEY_REPEAT_PCT, 0)
+    session.commit()
+    search = make_search(session, MonitorType.AUTO_WEEKEND)
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=6)
+    snap = add_snapshot(session, search, "google_flights", 99.5, hours_ago=0)
+    text = sent_text(run_alert(session, search, snap))
+    assert "Cambio fonte" in text
+
+
+def test_target_bypasses_dedup_gate(session):
+    # Ripetizione 10%: il gate frenerebbe 49 (livello 52, bound
+    # materiale 46,8), ma l'obiettivo bypassa e fissa il livello.
+    save_threshold(session, load_thresholds(session), KEY_REPEAT_PCT, 10.0)
+    session.commit()
+    search = make_search(session, MonitorType.AUTO_WEEKEND)
+    add_snapshot(session, search, "ryanair", 60.0, hours_ago=6)
+    drop = add_snapshot(session, search, "ryanair", 52.0, hours_ago=3)
+    sent_text(run_alert(session, search, drop))
+    target = add_snapshot(session, search, "ryanair", 49.0, hours_ago=0)
+    text = sent_text(run_alert(session, search, target))
+    assert "Prezzo obiettivo raggiunto" in text
+    assert dedup_level(session, search) == 49.0
+
+
+def test_target_fixes_level_and_suppressed_target_ordinary_gated(session):
+    search = make_search(session)
+    first = add_snapshot(session, search, "ryanair", 45.0, hours_ago=9)
+    sent_text(run_alert(session, search, first))
+    assert dedup_level(session, search) == 45.0
+    add_snapshot(session, search, "ryanair", 49.0, hours_ago=6)
+    # Obiettivo soppresso dal suo anti-spam (45,5 sopra il livello 45,
+    # nessuna risalita sopra 50); l'ordinario -7% viene frenato dal
+    # gate (bound 44,1, rimbalzo 49 < riarmo 49,5).
+    snap = add_snapshot(session, search, "ryanair", 45.5, hours_ago=0)
+    run_alert(session, search, snap).send_message.assert_not_awaited()
+    assert session.query(AlertSent).count() == 1
+    assert dedup_level(session, search) == 45.0
+
+
+def test_dedup_rise_symmetric_suppressed_then_material(session):
+    search = make_search(session)  # manuale: rincari attivi
+    add_snapshot(session, search, "ryanair", 90.0, hours_ago=18)
+    rise = add_snapshot(session, search, "ryanair", 99.0, hours_ago=15)
+    sent_text(run_alert(session, search, rise))
+    assert dedup_level(session, search, DEDUP_DIRECTION_RISE) == 99.0
+    # Discesa e ritorno allo stesso livello di rincaro: soppresso
+    # (bound materiale 100,98, nessuna rilevazione <= 89,1 di riarmo).
+    add_snapshot(session, search, "ryanair", 94.0, hours_ago=12)
+    again = add_snapshot(session, search, "ryanair", 99.0, hours_ago=9)
+    run_alert(session, search, again).send_message.assert_not_awaited()
+    # Miglioramento materiale oltre il bound: alert.
+    add_snapshot(session, search, "ryanair", 96.0, hours_ago=6)
+    material = add_snapshot(session, search, "ryanair", 101.0, hours_ago=0)
+    text = sent_text(run_alert(session, search, material))
+    assert "Rincaro" in text
+    assert dedup_level(session, search, DEDUP_DIRECTION_RISE) == 101.0
+
+
+def test_dedup_rearm_rise_alerts_below_old_level(session):
+    search = make_search(session)
+    add_snapshot(session, search, "ryanair", 90.0, hours_ago=12)
+    rise = add_snapshot(session, search, "ryanair", 99.0, hours_ago=9)
+    sent_text(run_alert(session, search, rise))
+    # Crollo a 88 (<= 99 x 0,90 = 89,1): riarmo del livello rincaro.
+    add_snapshot(session, search, "ryanair", 88.0, hours_ago=6)
+    again = add_snapshot(session, search, "ryanair", 94.0, hours_ago=0)
+    text = sent_text(run_alert(session, search, again))
+    assert "Rincaro" in text
+    assert dedup_level(session, search, DEDUP_DIRECTION_RISE) == 94.0
+
+
+def test_dedup_repeat_zero_restores_previous_behaviour(session):
+    save_threshold(session, load_thresholds(session), KEY_REPEAT_PCT, 0)
+    session.commit()
+    search = make_search(session, MonitorType.AUTO_WEEKEND)
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=12)
+    drop = add_snapshot(session, search, "ryanair", 94.0, hours_ago=9)
+    sent_text(run_alert(session, search, drop))
+    add_snapshot(session, search, "ryanair", 98.0, hours_ago=6)
+    again = add_snapshot(session, search, "ryanair", 93.0, hours_ago=0)
+    sent_text(run_alert(session, search, again))
+    assert session.query(AlertSent).count() == 2
+
+
+def test_dedup_baseline_reset_ignores_old_level(session):
+    search = make_search(session, MonitorType.AUTO_WEEKEND)
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=12)
+    drop = add_snapshot(session, search, "ryanair", 94.0, hours_ago=9)
+    sent_text(run_alert(session, search, drop))
+    # Cambio date (/modifica): nuova baseline, livello azzerato.
+    search.alert_baseline_reset_at = BASE_TIME - timedelta(hours=6)
+    session.commit()
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=3)
+    again = add_snapshot(session, search, "ryanair", 94.0, hours_ago=0)
+    sent_text(run_alert(session, search, again))
+    state = session.query(AlertDedupState).filter_by(
+        search_id=search.id, direction=DEDUP_DIRECTION_DROP).one()
+    assert state.baseline_reset_at == search.alert_baseline_reset_at
+
+
+def test_dedup_level_survives_promotion(session):
+    search = make_search(session, MonitorType.AUTO_WEEKEND)
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=12)
+    drop = add_snapshot(session, search, "ryanair", 94.0, hours_ago=9)
+    sent_text(run_alert(session, search, drop))
+    search.full_monitoring = True  # promozione: livello conservato
+    session.commit()
+    add_snapshot(session, search, "ryanair", 98.0, hours_ago=6)
+    again = add_snapshot(session, search, "ryanair", 93.0, hours_ago=0)
+    run_alert(session, search, again).send_message.assert_not_awaited()
+    assert dedup_level(session, search) == 94.0
+
+
+def test_dedup_state_written_only_on_successful_send(session):
+    search = make_search(session, MonitorType.AUTO_WEEKEND)
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=6)
+    drop = add_snapshot(session, search, "ryanair", 94.0, hours_ago=0)
+    failing_bot = AsyncMock()
+    failing_bot.send_message.side_effect = RuntimeError("telegram giu'")
+    with pytest.raises(RuntimeError):
+        asyncio.run(alerts.maybe_send_alert(session, failing_bot, search, drop))
+    session.rollback()
+    assert session.query(AlertSent).count() == 0
+    assert session.query(AlertDedupState).count() == 0
+    # Retry riuscito: alert e livello registrati insieme.
+    sent_text(run_alert(session, search, drop))
+    assert dedup_level(session, search) == 94.0
+
+
+def test_init_db_creates_alert_dedup_state_table(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path / 'legacy.db'}")
+    monkeypatch.setattr(db, "engine", engine)
+    db.init_db()
+    db.init_db()  # idempotente
+    assert "alert_dedup_state" in inspect(engine).get_table_names()

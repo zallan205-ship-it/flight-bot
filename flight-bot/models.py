@@ -174,6 +174,53 @@ class AlertSent(Base):
     alert_type = Column(String(16), nullable=True)
 
 
+# Direzioni del livello gia' notificato (deduplicazione alert,
+# decisione Alexander 2026-12-30): ribasso e rincaro hanno livelli
+# indipendenti, cosi' un alert di rincaro non frena un ribasso e
+# viceversa.
+DEDUP_DIRECTION_DROP = "drop"
+DEDUP_DIRECTION_RISE = "rise"
+
+
+class AlertDedupState(Base):
+    """Ultimo livello di prezzo gia' notificato, per ricerca e direzione.
+
+    Deduplicazione alert (PR1, decisione Alexander 2026-12-30): un
+    nuovo alert ordinario o cross-source nella stessa direzione parte
+    solo se il prezzo migliora il livello gia' segnalato di almeno la
+    percentuale di ripetizione (/soglie ripetizione, default 2%), o se
+    nel frattempo una rilevazione ha riarmato il livello (rimbalzo di
+    almeno il 10% oltre il livello). L'alert obiettivo bypassa il gate
+    ma fissa il livello di ribasso. Vedi alerts._dedup_gate_allows.
+
+    Tabella nuova creata da create_all: migrazione additive, nessuna
+    tabella esistente alterata, rollback = drop della tabella.
+    baseline_reset_at e' la baseline con cui il livello e' stato
+    fissato: se la ricerca ha azzerato la baseline (/modifica con
+    cambio date) il livello viene ignorato. La riattivazione dopo
+    elimina (/monitora, /cerca) cancella le righe.
+    """
+    __tablename__ = "alert_dedup_state"
+
+    id = Column(Integer, primary_key=True)
+    search_id = Column(Integer, ForeignKey("monitored_search.id"),
+                       nullable=False)
+    direction = Column(String(8), nullable=False)
+    level_price = Column(Float, nullable=False)
+    price_snapshot_id = Column(Integer, ForeignKey("price_snapshot.id"),
+                               nullable=False)
+    baseline_reset_at = Column(DateTime, nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow,
+                        onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "search_id", "direction",
+            name="uq_alert_dedup_state_search_direction"
+        ),
+    )
+
+
 class SerpApiQuotaUsage(Base):
     """Contatore persistente richieste SerpApi per finestra (mese/ora).
 
@@ -261,7 +308,7 @@ class AlertConfig(Base):
     """Soglie alert configurabili da Telegram (Fase 3).
 
     Una riga per chiave modificata da /soglie (drop_pct, rise_pct,
-    cross_source_pct, target_price_eur); le chiavi senza riga usano i
+    cross_source_pct, repeat_pct, target_price_eur); le chiavi senza riga usano i
     default in alert_thresholds.py, il reset cancella tutte le righe.
     Tabella nuova creata da create_all: migrazione additive, nessuna
     tabella esistente alterata.
