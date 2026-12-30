@@ -26,6 +26,7 @@ from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker
 
 import alerts
+import auto_routes
 import bot
 import db
 import scheduler
@@ -35,6 +36,23 @@ from models import (
 )
 
 BASE_TIME = datetime(2026, 12, 29, 12, 0, 0)
+
+
+class _FrozenDatetime(datetime):
+    """Orologio congelato a BASE_TIME per auto_routes (settimo giro
+    CodeRabbit PR #21): la corrispondenza sulla coppia esatta di date
+    generata nell'orizzonte dipende da datetime.now(), quindi i test
+    di de-promozione riuscita devono essere indipendenti dalla data
+    reale. Costruzione datetime invariata."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return BASE_TIME
+
+
+@pytest.fixture()
+def frozen_auto_routes_clock(monkeypatch):
+    monkeypatch.setattr(auto_routes, "datetime", _FrozenDatetime)
 
 
 @pytest.fixture()
@@ -131,7 +149,8 @@ def test_delete_manual_soft_delete_keeps_history(session):
     assert session.query(MonitoredSearch).count() == 1
 
 
-def test_delete_promoted_returns_to_auto(session):
+def test_delete_promoted_returns_to_auto(session,
+                                         frozen_auto_routes_clock):
     search = make_search(session, monitor_type=MonitorType.AUTO_WEEKEND,
                          full_monitoring=True, topic=13)
     add_snapshot(session, search, "ryanair", 80.0, BASE_TIME)
@@ -144,7 +163,8 @@ def test_delete_promoted_returns_to_auto(session):
     assert session.query(PriceSnapshot).count() == 1
 
 
-def test_demotion_restores_configured_auto_windows(session):
+def test_demotion_restores_configured_auto_windows(
+        session, frozen_auto_routes_clock):
     """Quarto giro CodeRabbit: alla de-promozione la fascia esplicita
     del promosso non resta in vigore da automatico fino alla sync."""
     # Sabato 06/02/2027 -> domenica 07/02/2027 PSA->CAG: weekend
