@@ -22,6 +22,7 @@ _ADDITIVE_COLUMNS = [
     ("monitored_search", "alert_baseline_reset_at", "TIMESTAMP"),
     ("monitored_search", "note", "VARCHAR(200)"),
     ("monitored_search", "lifecycle_revision", "INTEGER"),
+    ("monitored_search", "dedup_reset_revision", "INTEGER"),
     ("monitored_search", "explicit_window_override", "BOOLEAN"),
     ("price_snapshot", "search_departure_date", "TIMESTAMP"),
     ("price_snapshot", "search_return_date", "TIMESTAMP"),

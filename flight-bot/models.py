@@ -86,6 +86,16 @@ class MonitoredSearch(Base):
     # (una conferma vecchia non elimina la configurazione nuova).
     # NULL legacy = 0. Colonna additive idempotente in db.init_db.
     lifecycle_revision = Column(Integer, nullable=True, default=0)
+    # Generazione dei soli reset di deduplicazione (review CodeRabbit
+    # PR #22): cresce solo quando il livello gia' notificato viene
+    # azzerato dalla riattivazione (/monitora, /cerca). Distingue quel
+    # reset dalle modifiche che conservano lo stato (nota, fascia,
+    # promozione/de-promozione), che avanzano lifecycle_revision ma
+    # non devono far perdere il livello di un alert in invio. Il
+    # cambio date e' coperto dal confronto su alert_baseline_reset_at.
+    # NULL legacy = 0. Colonna additive idempotente in db.init_db;
+    # in rollback puo' restare (il codice precedente la ignora).
+    dedup_reset_revision = Column(Integer, nullable=True, default=0)
     # Fascia esplicita scelta con /modifica su un promosso: la sync
     # automatica non deve sovrascriverla con la fascia /automatiche
     # (review CodeRabbit PR #21). Azzerata alla de-promozione.
@@ -276,6 +286,23 @@ def bump_lifecycle_revision(search: MonitoredSearch) -> int:
     """Avanza la revisione: invalida risultati in volo e conferme."""
     search.lifecycle_revision = lifecycle_revision_of(search) + 1
     return search.lifecycle_revision
+
+
+def dedup_reset_revision_of(search: MonitoredSearch) -> int:
+    """Generazione reset deduplicazione, 0 per le righe legacy."""
+    return getattr(search, "dedup_reset_revision", None) or 0
+
+
+def bump_dedup_reset_revision(search: MonitoredSearch) -> int:
+    """Segna un azzeramento del livello gia' notificato.
+
+    Da chiamare solo dove le righe AlertDedupState vengono cancellate
+    (riattivazione /monitora e /cerca), nella stessa transazione: un
+    alert in invio dalla vita precedente, al ritorno da Telegram,
+    vede la generazione cambiata e non riscrive il vecchio livello.
+    """
+    search.dedup_reset_revision = dedup_reset_revision_of(search) + 1
+    return search.dedup_reset_revision
 
 
 class AutoRouteConfig(Base):

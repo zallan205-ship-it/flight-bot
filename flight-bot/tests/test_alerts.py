@@ -34,6 +34,7 @@ from models import (  # noqa: E402
     MonitoredSearch,
     MonitorType,
     PriceSnapshot,
+    bump_dedup_reset_revision,
     bump_lifecycle_revision,
 )
 
@@ -803,10 +804,10 @@ def test_dedup_state_written_only_on_successful_send(session):
 def test_dedup_level_not_restored_after_reactivation_during_send(session):
     """Review CodeRabbit PR #22: elimina+riattivazione mentre l'invio
     Telegram e' in corso azzerano il livello e avanzano la
-    lifecycle_revision; al ritorno dell'invio il livello della vita
-    precedente non deve essere riscritto (sopprimerebbe il primo
-    alert della nuova vita). L'AlertSent resta: il messaggio e'
-    stato inviato davvero."""
+    generazione di reset dedup; al ritorno dell'invio il livello
+    della vita precedente non deve essere riscritto (sopprimerebbe
+    il primo alert della nuova vita). L'AlertSent resta: il
+    messaggio e' stato inviato davvero."""
     search = make_search(session, MonitorType.AUTO_WEEKEND)
     add_snapshot(session, search, "ryanair", 100.0, hours_ago=6)
     drop = add_snapshot(session, search, "ryanair", 94.0, hours_ago=0)
@@ -821,6 +822,7 @@ def test_dedup_level_not_restored_after_reactivation_during_send(session):
             row = other.get(MonitoredSearch, search.id)
             bump_lifecycle_revision(row)  # elimina
             bump_lifecycle_revision(row)  # riattivazione
+            bump_dedup_reset_revision(row)
             other.query(AlertDedupState).filter_by(
                 search_id=search.id).delete()
             other.commit()
@@ -833,9 +835,70 @@ def test_dedup_level_not_restored_after_reactivation_during_send(session):
     assert session.query(AlertDedupState).count() == 0
 
 
+def test_dedup_level_kept_after_note_or_promotion_during_send(session):
+    """Review CodeRabbit PR #22 (re-review su aaebacb): una modifica
+    che conserva lo stato (nota /modifica, promozione) durante
+    l'invio avanza lifecycle_revision ma non e' un reset dedup: il
+    livello dell'alert consegnato va fissato e sopprime il quasi-
+    duplicato successivo (94 -> 98 -> 93, bound 92,12, no riarmo)."""
+    search = make_search(session, MonitorType.MANUAL)
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=6)
+    drop = add_snapshot(session, search, "ryanair", 94.0, hours_ago=0)
+
+    async def edit_during_send(**kwargs):
+        session.commit()
+        factory = sessionmaker(bind=session.get_bind(),
+                               expire_on_commit=False)
+        with factory() as other:
+            row = other.get(MonitoredSearch, search.id)
+            row.note = "weekend con lei"
+            bump_lifecycle_revision(row)  # /modifica sola nota
+            bump_lifecycle_revision(row)  # promozione/de-promozione
+            other.commit()
+
+    bot = AsyncMock()
+    bot.send_message.side_effect = edit_during_send
+    asyncio.run(alerts.maybe_send_alert(session, bot, search, drop))
+    assert bot.send_message.await_count == 1
+    assert dedup_level(session, search) == 94.0
+    add_snapshot(session, search, "ryanair", 98.0, hours_ago=0)
+    again = add_snapshot(session, search, "ryanair", 93.0, hours_ago=0)
+    run_alert(session, search, again).send_message.assert_not_awaited()
+    assert dedup_level(session, search) == 94.0
+
+
+def test_dedup_level_not_recorded_after_baseline_reset_during_send(session):
+    """Cambio date /modifica durante l'invio: la baseline catturata a
+    inizio valutazione non e' piu' quella corrente, il livello
+    dell'era precedente non va ancorato alla nuova baseline."""
+    search = make_search(session, MonitorType.MANUAL)
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=6)
+    drop = add_snapshot(session, search, "ryanair", 94.0, hours_ago=0)
+
+    async def reset_during_send(**kwargs):
+        session.commit()
+        factory = sessionmaker(bind=session.get_bind(),
+                               expire_on_commit=False)
+        with factory() as other:
+            row = other.get(MonitoredSearch, search.id)
+            row.alert_baseline_reset_at = BASE_TIME
+            bump_lifecycle_revision(row)
+            other.commit()
+
+    bot = AsyncMock()
+    bot.send_message.side_effect = reset_during_send
+    asyncio.run(alerts.maybe_send_alert(session, bot, search, drop))
+    assert bot.send_message.await_count == 1
+    assert session.query(AlertSent).count() == 1
+    assert session.query(AlertDedupState).count() == 0
+
+
 def test_init_db_creates_alert_dedup_state_table(tmp_path, monkeypatch):
     engine = create_engine(f"sqlite:///{tmp_path / 'legacy.db'}")
     monkeypatch.setattr(db, "engine", engine)
     db.init_db()
     db.init_db()  # idempotente
     assert "alert_dedup_state" in inspect(engine).get_table_names()
+    columns = {c["name"] for c in inspect(engine).get_columns(
+        "monitored_search")}
+    assert "dedup_reset_revision" in columns

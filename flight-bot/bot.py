@@ -80,7 +80,8 @@ from db import SessionLocal
 from history import MIN_HISTORY_SAMPLES, route_statistics
 from models import (
     AlertDedupState, MonitoredSearch, MonitorType, build_flight_key,
-    bump_lifecycle_revision, lifecycle_revision_of,
+    bump_dedup_reset_revision, bump_lifecycle_revision,
+    lifecycle_revision_of,
 )
 from calibration import _find_red_period
 from scrape_runner import ScrapeRunnerClosed, run_scrape
@@ -250,6 +251,7 @@ async def monitora(update: Update, context: ContextTypes.DEFAULT_TYPE):
             # Riattivazione = nuova vita: il livello gia' notificato
             # della vita precedente non deve frenare il primo alert
             # (deduplicazione, decisione Alexander 2026-12-30).
+            bump_dedup_reset_revision(existing)
             session.query(AlertDedupState).filter_by(
                 search_id=existing.id).delete()
             if note is not None:
@@ -602,6 +604,7 @@ async def gestisci_selezione(update: Update, context: ContextTypes.DEFAULT_TYPE)
             bump_lifecycle_revision(existing)
             # Come /monitora: riattivazione azzera il livello gia'
             # notificato della vita precedente.
+            bump_dedup_reset_revision(existing)
             session.query(AlertDedupState).filter_by(
                 search_id=existing.id).delete()
             session.commit()

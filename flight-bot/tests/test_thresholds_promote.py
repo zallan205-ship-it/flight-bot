@@ -531,6 +531,7 @@ def test_reactivation_via_monitora_clears_dedup_state(session):
     assert search.active is True
     assert "riattivato" in message.replies[0]
     assert session.query(AlertDedupState).count() == 0
+    assert search.dedup_reset_revision == 1
 
 
 def test_reactivation_via_cerca_clears_dedup_state(session):
@@ -546,3 +547,4 @@ def test_reactivation_via_cerca_clears_dedup_state(session):
     assert search.active is True
     assert "riattivato" in query.message.replies[0]
     assert session.query(AlertDedupState).count() == 0
+    assert search.dedup_reset_revision == 1

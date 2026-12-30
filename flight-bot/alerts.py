@@ -21,7 +21,7 @@ from models import (
     MonitoredSearch,
     MonitorType,
     PriceSnapshot,
-    lifecycle_revision_of,
+    dedup_reset_revision_of,
 )
 from calibration import get_optimal_window
 from baseline import get_baseline, PriceTier
@@ -151,12 +151,14 @@ async def maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
             return
         await _maybe_send_alert(
             session, bot, search, new_snapshot,
-            lifecycle_revision=lifecycle_revision_of(search))
+            dedup_reset_revision=dedup_reset_revision_of(search),
+            baseline_reset_at=baseline_reset_at)
 
 
 async def _maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
                             new_snapshot: PriceSnapshot,
-                            lifecycle_revision: int) -> None:
+                            dedup_reset_revision: int,
+                            baseline_reset_at: datetime | None) -> None:
     """
     Da chiamare subito dopo aver salvato un nuovo PriceSnapshot.
 
@@ -255,7 +257,7 @@ async def _maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
                 and last.source != new_snapshot.source else None),
             alert_type=ALERT_TYPE_TARGET,
             target_price=thresholds.target_price_eur,
-            lifecycle_revision=lifecycle_revision)
+            dedup_reset_revision=dedup_reset_revision, baseline_reset_at=baseline_reset_at)
         return
 
     if not previous_snapshots:
@@ -275,7 +277,7 @@ async def _maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
                 await _send_alert(session, bot, search, new_snapshot,
                                   same_source.price_eur, change_pct,
                                   is_drop=True,
-                                  lifecycle_revision=lifecycle_revision)
+                                  dedup_reset_revision=dedup_reset_revision, baseline_reset_at=baseline_reset_at)
             return
         if change_pct > 0 and change_pct >= thresholds.rise_pct - _epsilon(thresholds.rise_pct) and full_monitoring:
             if _dedup_gate_allows(session, search, new_snapshot,
@@ -284,7 +286,7 @@ async def _maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
                 await _send_alert(session, bot, search, new_snapshot,
                                   same_source.price_eur, change_pct,
                                   is_drop=False,
-                                  lifecycle_revision=lifecycle_revision)
+                                  dedup_reset_revision=dedup_reset_revision, baseline_reset_at=baseline_reset_at)
             return
 
     # Eccezione cross-source: solo ribassi forti da una fonte diversa
@@ -321,7 +323,7 @@ async def _maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
     await _send_alert(session, bot, search, new_snapshot, last.price_eur,
                       change_pct, is_drop=True, previous_source=last.source,
                       alert_type=ALERT_TYPE_CROSS_SOURCE,
-                      lifecycle_revision=lifecycle_revision)
+                      dedup_reset_revision=dedup_reset_revision, baseline_reset_at=baseline_reset_at)
 
 
 def _at_or_beyond(price: float, bound: float, is_drop: bool) -> bool:
@@ -425,7 +427,8 @@ def _dedup_gate_allows(session: Session, search: MonitoredSearch,
 
 
 def _record_dedup_level(session: Session, search: MonitoredSearch,
-                        snapshot: PriceSnapshot, is_drop: bool) -> None:
+                        snapshot: PriceSnapshot, is_drop: bool,
+                        baseline_reset_at: datetime | None = None) -> None:
     """Fissa il livello gia' notificato (senza commit: lo fa _send_alert).
 
     Una valutazione ritardata su uno snapshot precedente a quello che
@@ -434,7 +437,10 @@ def _record_dedup_level(session: Session, search: MonitoredSearch,
     (livello migliore: si conserva quello).
     """
     direction = DEDUP_DIRECTION_DROP if is_drop else DEDUP_DIRECTION_RISE
-    baseline_reset_at = getattr(search, "alert_baseline_reset_at", None)
+    # Baseline catturata a inizio valutazione, non riletta dalla riga:
+    # se /modifica ha cambiato le date durante l'invio, _send_alert
+    # salta gia' la scrittura; qui il livello resta comunque ancorato
+    # all'era in cui l'alert e' stato valutato.
     found = _dedup_state(session, search, direction)
     if found is None:
         session.add(AlertDedupState(
@@ -581,7 +587,8 @@ async def _send_alert(session: Session, bot: Bot, search: MonitoredSearch,
                        previous_source: str | None = None,
                        alert_type: str = ALERT_TYPE_ORDINARY,
                        target_price: float | None = None,
-                       lifecycle_revision: int | None = None) -> None:
+                       dedup_reset_revision: int | None = None,
+                       baseline_reset_at: datetime | None = None) -> None:
     message = _build_alert_message(session, search, snapshot, previous_price,
                                    change_pct, is_drop, previous_source,
                                    target_price)
@@ -594,32 +601,39 @@ async def _send_alert(session: Session, bot: Bot, search: MonitoredSearch,
         reply_markup=_promote_markup(search),
     )
 
-    # Riverifica del ciclo di vita nella stessa transazione della
-    # scrittura del livello (review CodeRabbit PR #22): mentre si
-    # attendeva Telegram, /elimina + riattivazione (/monitora o
-    # /cerca) possono aver azzerato il livello e avanzato la
-    # lifecycle_revision. Il SELECT ... FOR UPDATE sulla riga della
-    # ricerca serializza con quegli handler (che aggiornano la stessa
-    # riga): o la riattivazione ha gia' committato e la revisione
-    # diversa fa saltare la scrittura del livello della vita
-    # precedente, o attende questo commit e poi cancella il livello
-    # appena scritto. L'AlertSent si registra comunque: il messaggio
-    # e' stato inviato davvero.
-    lifecycle_changed = False
-    if lifecycle_revision is not None:
+    # Riverifica dei soli reset di deduplicazione nella stessa
+    # transazione della scrittura del livello (review CodeRabbit
+    # PR #22): mentre si attendeva Telegram, /elimina + riattivazione
+    # (/monitora o /cerca) possono aver azzerato il livello, oppure
+    # /modifica con cambio date puo' aver azzerato la baseline. Il
+    # SELECT ... FOR UPDATE sulla riga della ricerca serializza con
+    # quegli handler (che aggiornano la stessa riga): o il reset ha
+    # gia' committato e generazione/baseline diverse fanno saltare la
+    # scrittura del livello della vita precedente, o attende questo
+    # commit e poi cancella/ignora il livello appena scritto. Le
+    # modifiche che conservano lo stato (nota, fascia, promozione/
+    # de-promozione) avanzano solo lifecycle_revision e NON fanno
+    # perdere il livello. L'AlertSent si registra comunque: il
+    # messaggio e' stato inviato davvero.
+    dedup_reset = False
+    if dedup_reset_revision is None:
+        baseline_reset_at = getattr(search, "alert_baseline_reset_at", None)
+    else:
         current = session.execute(
             select(MonitoredSearch)
             .where(MonitoredSearch.id == search.id)
             .with_for_update()
             .execution_options(populate_existing=True)
         ).scalar_one_or_none()
-        lifecycle_changed = (
+        dedup_reset = (
             current is None
-            or lifecycle_revision_of(current) != lifecycle_revision)
-        if lifecycle_changed:
+            or dedup_reset_revision_of(current) != dedup_reset_revision
+            or getattr(current, "alert_baseline_reset_at", None)
+            != baseline_reset_at)
+        if dedup_reset:
             logger.info(
-                "Livello deduplicazione non fissato: ciclo di vita "
-                "cambiato durante l'invio (search_id=%s)", search.id)
+                "Livello deduplicazione non fissato: reset durante "
+                "l'invio (search_id=%s)", search.id)
 
     session.add(AlertSent(search_id=search.id, price_snapshot_id=snapshot.id,
                           alert_type=alert_type))
@@ -631,8 +645,9 @@ async def _send_alert(session: Session, bot: Bot, search: MonitoredSearch,
     # livello resta allineato all'ultimo alert se il gate viene
     # riacceso). Resta il caveat noto: invio riuscito ma commit
     # fallito puo' produrre un duplicato.
-    if not lifecycle_changed:
-        _record_dedup_level(session, search, snapshot, is_drop)
+    if not dedup_reset:
+        _record_dedup_level(session, search, snapshot, is_drop,
+                            baseline_reset_at=baseline_reset_at)
     session.commit()
 
 
