@@ -190,7 +190,8 @@ def _manual_twin_warning(session, search) -> str:
     return (f"\n⚠️ Esiste già un monitoraggio manuale gemello attivo "
             f"({twin.flight_key}) stessa rotta e stesse date: "
             f"entrambi restano attivi e possono generare alert doppi "
-            f"(fasce e topic diversi). Nessuna pulizia automatica: "
+            f"(fasce diverse, stesso topic dei monitoraggi manuali). "
+            f"Nessuna pulizia automatica: "
             f"se non lo vuoi, elimina uno dei due con /elimina.")
 
 
@@ -201,10 +202,15 @@ def _duplicate_twin_warning(summary: dict) -> str:
         return ""
     kind = ("automatico" if summary.get("duplicate_twin_type")
             == MonitorType.AUTO_WEEKEND else "manuale")
+    # Un promosso e una manuale condividono il topic manuale
+    # (review CodeRabbit PR #23): niente promessa di topic diversi.
+    topics = ("fasce diverse, stesso topic"
+              if summary.get("duplicate_twin_same_topic")
+              else "fasce e topic diversi")
     return (f"\n⚠️ Avviso duplicato: esiste già un monitoraggio "
             f"{kind} gemello attivo ({twin_key}) stessa rotta e "
             f"stesse date: entrambi restano attivi e possono "
-            f"generare alert doppi (fasce e topic diversi). Nessuna "
+            f"generare alert doppi ({topics}). Nessuna "
             f"pulizia automatica: se non lo vuoi, elimina uno dei "
             f"due con /elimina.")
 
@@ -283,6 +289,19 @@ def _create_or_reactivate_manual(session, *, origin, destination,
     return "created", new_search
 
 
+def _auto_band_phrase(auto) -> str:
+    """Fascia reale dell'automatica gemella, per i testi di scelta.
+
+    Un promosso puo' avere una fascia personalizzata con /modifica
+    (explicit_window_override, review CodeRabbit PR #23): descriverla
+    come fascia weekend sarebbe falso, e tenerlo non la ripristina.
+    """
+    if auto.full_monitoring and getattr(
+            auto, "explicit_window_override", False):
+        return "fascia oraria attuale (personalizzata, resta invariata)"
+    return "fascia weekend"
+
+
 def _dup_choice_keyboard(context, kind, auto, separate_label, **extra):
     """Registra la scelta pendente e ritorna la tastiera.
 
@@ -294,6 +313,10 @@ def _dup_choice_keyboard(context, kind, auto, separate_label, **extra):
     token = secrets.token_hex(4)
     pending = {
         "token": token, "kind": kind, "auto_id": auto.id,
+        # Revisione al momento della scelta: se l'automatica cambia
+        # nel frattempo (es. de-promossa con /elimina), il pulsante
+        # promuovi/tieni vecchio non deve agire (review PR #23).
+        "auto_lifecycle_revision": lifecycle_revision_of(auto),
         "origin": auto.origin, "destination": auto.destination,
         "started_at": datetime.now(), **extra,
     }
@@ -321,31 +344,35 @@ def _dup_choice_text(kind, auto, origin, destination, departure,
     dates = f"andata {departure:%d/%m/%Y}"
     if return_date:
         dates += f", ritorno {return_date:%d/%m/%Y}"
+    band = _auto_band_phrase(auto)
+    # Promosso e manuale condividono il topic manuale (PR #23).
+    topics = ("due ricerche nello stesso topic dei monitoraggi "
+              "manuali" if auto.full_monitoring
+              else "due ricerche e due topic")
     if auto.full_monitoring:
         head = (f"⚠️ Esiste già un monitoraggio automatico promosso "
                 f"({auto.flight_key}) per {origin} → {destination}, "
                 f"{dates}: è già in monitoraggio completo (ribassi + "
-                f"rincari, fascia weekend).")
+                f"rincari, {band}).")
         promote_line = ("• Tieni automatica già promossa: nessuna "
                         "nuova ricerca.")
     else:
         head = (f"⚠️ Esiste già un monitoraggio automatico "
                 f"({auto.flight_key}) per {origin} → {destination}, "
-                f"{dates} (fascia weekend, solo ribassi finché non "
+                f"{dates} ({band}, solo ribassi finché non "
                 f"viene promosso).")
         promote_line = ("• Promuovi automatica: stessa riga e "
                         "storico, da ora anche rincari e topic "
-                        "manuale; la fascia weekend resta.")
+                        f"manuale; la {band} resta.")
     if kind == "cerca":
         separate_line = ("• Crea manuale separata: segue la fascia "
                          "del volo scelto, mentre l'automatica "
-                         "segue la fascia weekend; due ricerche e "
-                         "due topic, possibili alert doppi.")
+                         f"segue la {band}; {topics}, "
+                         "possibili alert doppi.")
     else:
         separate_line = ("• Crea manuale separata: tutti gli orari, "
-                         "mentre l'automatica segue la fascia "
-                         "weekend; due ricerche e due topic, "
-                         "possibili alert doppi.")
+                         f"mentre l'automatica segue la {band}; "
+                         f"{topics}, possibili alert doppi.")
     text = (f"{head}\nNessun monitoraggio creato: scegli tu.\n"
             f"{promote_line}\n{separate_line}")
     if inactive_manual is not None:
@@ -941,6 +968,21 @@ async def gestisci_scelta_duplicato(update: Update,
             and _same_calendar_day(auto.return_date, return_date))
 
         if action == "promote":
+            if (auto is not None and pending.get(
+                    "auto_lifecycle_revision") is not None
+                    and pending["auto_lifecycle_revision"]
+                    != lifecycle_revision_of(auto)):
+                # Cambiata dopo la scelta (es. de-promossa con
+                # /elimina): un pulsante vecchio non deve
+                # ri-promuoverla annullando l'ultima azione.
+                await query.answer("Automatica cambiata nel frattempo.",
+                                   show_alert=True)
+                await query.edit_message_text(
+                    "L'automatica gemella è cambiata dopo questa "
+                    "scelta (modificata, promossa o de-promossa): "
+                    "niente promosso e niente creato. Ripeti il "
+                    "comando se vuoi creare il monitoraggio.")
+                return
             if not auto_still_twin:
                 await query.answer("Automatica gemella non più attiva.",
                                    show_alert=True)
@@ -950,11 +992,22 @@ async def gestisci_scelta_duplicato(update: Update,
                     "Ripeti il comando se vuoi creare il monitoraggio.")
                 return
             if auto.full_monitoring:
+                # La nota di /monitora non va persa in silenzio
+                # (review CodeRabbit PR #23): si salva come nel
+                # percorso di promozione normale.
+                note = pending.get("note")
+                if note:
+                    auto.note = note
+                    bump_lifecycle_revision(auto)
+                    session.commit()
                 await query.answer("Già in monitoraggio completo.")
-                await query.edit_message_text(
-                    f"⭐ {auto.flight_key} è già in monitoraggio "
-                    f"completo (ribassi + rincari, fascia weekend): "
-                    f"nessuna manuale separata creata.")
+                text = (f"⭐ {auto.flight_key} è già in monitoraggio "
+                        f"completo (ribassi + rincari, "
+                        f"{_auto_band_phrase(auto)}): "
+                        f"nessuna manuale separata creata.")
+                if note:
+                    text += f"\n📝 {note}"
+                await query.edit_message_text(text)
                 return
             active_manual = _find_twin(
                 session, origin, destination, departure, return_date,
@@ -1028,6 +1081,8 @@ async def gestisci_scelta_duplicato(update: Update,
         flight_key = search.flight_key
         twin_still_active = auto_still_twin
         auto_key = auto.flight_key if auto is not None else None
+        auto_band = _auto_band_phrase(auto) if auto is not None else None
+        auto_promoted = bool(auto is not None and auto.full_monitoring)
     finally:
         session.close()
 
@@ -1053,9 +1108,12 @@ async def gestisci_scelta_duplicato(update: Update,
     if pending.get("note"):
         text += f"\n📝 {pending['note']}"
     if twin_still_active:
+        topics = ("due ricerche nello stesso topic dei monitoraggi "
+                  "manuali" if auto_promoted
+                  else "due ricerche e due topic")
         text += (f"\n⚠️ L'automatica gemella ({auto_key}) resta "
-                 f"attiva con la fascia weekend: due ricerche e due "
-                 f"topic, possibili alert doppi.")
+                 f"attiva con la {auto_band}: {topics}, "
+                 f"possibili alert doppi.")
     await query.edit_message_text(text)
 
 
@@ -1308,7 +1366,12 @@ def _modify_search(session, search: MonitoredSearch, changes: dict,
             "duplicate_twin_key": (duplicate_twin.flight_key
                                    if duplicate_twin else None),
             "duplicate_twin_type": (duplicate_twin.monitor_type
-                                    if duplicate_twin else None)}
+                                    if duplicate_twin else None),
+            "duplicate_twin_same_topic": bool(
+                duplicate_twin is not None
+                and duplicate_twin.telegram_topic_id is not None
+                and duplicate_twin.telegram_topic_id
+                == search.telegram_topic_id)}
 
 
 def _confirmation_keyboard(search: MonitoredSearch) -> InlineKeyboardMarkup:

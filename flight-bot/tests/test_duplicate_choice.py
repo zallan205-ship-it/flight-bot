@@ -513,3 +513,91 @@ def test_existing_duplicate_groups_untouched(bot_session):
     bot_session.refresh(manual)
     assert auto.active is True and auto.full_monitoring is False
     assert manual.active is True
+
+
+# ------------------------------------- review CodeRabbit PR #23
+
+def test_keep_promoted_saves_note_and_custom_band_text(bot_session):
+    auto = make_search(bot_session, full_monitoring=True, topic=13)
+    auto.explicit_window_override = True
+    bot_session.commit()
+    update, context = ask_monitora(
+        bot_session, MONITORA_ARGS + ["nota", "weekend", "con", "lei"])
+    text, keyboard = reply_call(update)
+    assert "fascia oraria attuale" in text
+    assert "fascia weekend" not in text
+    assert "stesso topic" in text
+    assert "due topic" not in text
+    data = button_data(keyboard, "Tieni automatica già promossa")
+    cb_update, query = make_callback(data, context)
+    asyncio.run(bot.gestisci_scelta_duplicato(cb_update, context))
+    bot_session.refresh(auto)
+    assert auto.note == "weekend con lei"  # nota non persa
+    assert manuals(bot_session) == []
+    edited = query.edit_message_text.await_args.args[0]
+    assert "fascia oraria attuale" in edited
+    assert "weekend con lei" in edited
+
+
+def test_keep_promoted_after_demotion_does_not_repromote(bot_session):
+    auto = make_search(bot_session, full_monitoring=True, topic=13)
+    update, context = ask_monitora(bot_session)
+    _text, keyboard = reply_call(update)
+    data = button_data(keyboard, "Tieni automatica già promossa")
+    # De-promozione con /elimina nel frattempo: resta automatica
+    # attiva non promossa; il pulsante vecchio non la ri-promuove.
+    assert bot._delete_search(bot_session, auto) in (
+        "demoted", "demoted_deactivated")
+    bot_session.commit()
+    bot_session.refresh(auto)
+    assert auto.active is True and auto.full_monitoring is False
+    cb_update, query = make_callback(data, context)
+    asyncio.run(bot.gestisci_scelta_duplicato(cb_update, context))
+    bot_session.refresh(auto)
+    assert auto.full_monitoring is False
+    assert manuals(bot_session) == []
+    assert "cambiata" in query.edit_message_text.await_args.args[0]
+
+
+def test_separate_from_promoted_twin_same_topic_wording(bot_session):
+    auto = make_search(bot_session, full_monitoring=True, topic=13)
+    auto.explicit_window_override = True
+    bot_session.commit()
+    update, context = ask_monitora(bot_session)
+    _text, keyboard = reply_call(update)
+    data = button_data(keyboard, "Crea manuale separata")
+    cb_update, query = make_callback(data, context)
+    asyncio.run(bot.gestisci_scelta_duplicato(cb_update, context))
+    assert len(manuals(bot_session)) == 1
+    edited = query.edit_message_text.await_args.args[0]
+    assert "stesso topic" in edited
+    assert "due topic" not in edited
+    assert "fascia oraria attuale" in edited
+    assert "fascia weekend" not in edited
+
+
+def test_modifica_onto_promoted_twin_same_topic_wording(bot_session):
+    auto = make_search(bot_session, full_monitoring=True, topic=13)
+    manual = make_search(
+        bot_session, monitor_type=MonitorType.MANUAL,
+        full_monitoring=True, departure=datetime(2027, 3, 6),
+        return_date=datetime(2027, 3, 7), topic=13)
+    update, context = make_update(
+        [manual.flight_key, "06-02-2027", "07-02-2027"])
+    asyncio.run(bot.modifica(update, context))
+    text, _keyboard = reply_call(update)
+    assert "Avviso duplicato" in text
+    assert auto.flight_key in text
+    assert "stesso topic" in text
+    assert "topic diversi" not in text
+
+
+def test_promotion_twin_warning_same_topic_wording(bot_session):
+    make_search(bot_session, monitor_type=MonitorType.MANUAL,
+                full_monitoring=True, topic=13)
+    auto = make_search(bot_session)
+    update, context = make_update([auto.flight_key])
+    asyncio.run(bot.monitora(update, context))
+    text, _keyboard = reply_call(update)
+    assert "stesso topic" in text
+    assert "topic diversi" not in text
