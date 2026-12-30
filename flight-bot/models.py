@@ -194,7 +194,11 @@ class AlertDedupState(Base):
     ma fissa il livello di ribasso. Vedi alerts._dedup_gate_allows.
 
     Tabella nuova creata da create_all: migrazione additive, nessuna
-    tabella esistente alterata, rollback = drop della tabella.
+    tabella esistente alterata. Rollback: drop della tabella E
+    rimozione della riga 'repeat_pct' da alert_config (il codice
+    precedente rifiuta le chiavi sconosciute e ogni valutazione alert
+    fallirebbe; review CodeRabbit PR #22). Non usare /soglie reset
+    per il rollback: cancellerebbe anche le altre soglie personalizzate.
     baseline_reset_at e' la baseline con cui il livello e' stato
     fissato: se la ricerca ha azzerato la baseline (/modifica con
     cambio date) il livello viene ignorato. La riattivazione dopo

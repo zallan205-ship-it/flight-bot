@@ -34,6 +34,7 @@ from models import (  # noqa: E402
     MonitoredSearch,
     MonitorType,
     PriceSnapshot,
+    bump_lifecycle_revision,
 )
 
 BASE_TIME = datetime(2026, 12, 18, 12, 0, 0)
@@ -797,6 +798,39 @@ def test_dedup_state_written_only_on_successful_send(session):
     # Retry riuscito: alert e livello registrati insieme.
     sent_text(run_alert(session, search, drop))
     assert dedup_level(session, search) == 94.0
+
+
+def test_dedup_level_not_restored_after_reactivation_during_send(session):
+    """Review CodeRabbit PR #22: elimina+riattivazione mentre l'invio
+    Telegram e' in corso azzerano il livello e avanzano la
+    lifecycle_revision; al ritorno dell'invio il livello della vita
+    precedente non deve essere riscritto (sopprimerebbe il primo
+    alert della nuova vita). L'AlertSent resta: il messaggio e'
+    stato inviato davvero."""
+    search = make_search(session, MonitorType.AUTO_WEEKEND)
+    add_snapshot(session, search, "ryanair", 100.0, hours_ago=6)
+    drop = add_snapshot(session, search, "ryanair", 94.0, hours_ago=0)
+
+    async def reactivate_during_send(**kwargs):
+        # Chiude la transazione di lettura del mittente, poi simula
+        # /elimina + riattivazione da un'altra sessione committata.
+        session.commit()
+        factory = sessionmaker(bind=session.get_bind(),
+                               expire_on_commit=False)
+        with factory() as other:
+            row = other.get(MonitoredSearch, search.id)
+            bump_lifecycle_revision(row)  # elimina
+            bump_lifecycle_revision(row)  # riattivazione
+            other.query(AlertDedupState).filter_by(
+                search_id=search.id).delete()
+            other.commit()
+
+    bot = AsyncMock()
+    bot.send_message.side_effect = reactivate_during_send
+    asyncio.run(alerts.maybe_send_alert(session, bot, search, drop))
+    assert bot.send_message.await_count == 1
+    assert session.query(AlertSent).count() == 1
+    assert session.query(AlertDedupState).count() == 0
 
 
 def test_init_db_creates_alert_dedup_state_table(tmp_path, monkeypatch):

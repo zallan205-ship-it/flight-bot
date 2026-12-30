@@ -21,6 +21,7 @@ from models import (
     MonitoredSearch,
     MonitorType,
     PriceSnapshot,
+    lifecycle_revision_of,
 )
 from calibration import get_optimal_window
 from baseline import get_baseline, PriceTier
@@ -148,11 +149,14 @@ async def maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
                 and new_snapshot.scraped_at is not None
                 and new_snapshot.scraped_at <= baseline_reset_at):
             return
-        await _maybe_send_alert(session, bot, search, new_snapshot)
+        await _maybe_send_alert(
+            session, bot, search, new_snapshot,
+            lifecycle_revision=lifecycle_revision_of(search))
 
 
 async def _maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
-                            new_snapshot: PriceSnapshot) -> None:
+                            new_snapshot: PriceSnapshot,
+                            lifecycle_revision: int) -> None:
     """
     Da chiamare subito dopo aver salvato un nuovo PriceSnapshot.
 
@@ -250,7 +254,8 @@ async def _maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
                 last.source if last is not None
                 and last.source != new_snapshot.source else None),
             alert_type=ALERT_TYPE_TARGET,
-            target_price=thresholds.target_price_eur)
+            target_price=thresholds.target_price_eur,
+            lifecycle_revision=lifecycle_revision)
         return
 
     if not previous_snapshots:
@@ -269,7 +274,8 @@ async def _maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
                                   thresholds.repeat_pct):
                 await _send_alert(session, bot, search, new_snapshot,
                                   same_source.price_eur, change_pct,
-                                  is_drop=True)
+                                  is_drop=True,
+                                  lifecycle_revision=lifecycle_revision)
             return
         if change_pct > 0 and change_pct >= thresholds.rise_pct - _epsilon(thresholds.rise_pct) and full_monitoring:
             if _dedup_gate_allows(session, search, new_snapshot,
@@ -277,7 +283,8 @@ async def _maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
                                   thresholds.repeat_pct):
                 await _send_alert(session, bot, search, new_snapshot,
                                   same_source.price_eur, change_pct,
-                                  is_drop=False)
+                                  is_drop=False,
+                                  lifecycle_revision=lifecycle_revision)
             return
 
     # Eccezione cross-source: solo ribassi forti da una fonte diversa
@@ -313,7 +320,8 @@ async def _maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
 
     await _send_alert(session, bot, search, new_snapshot, last.price_eur,
                       change_pct, is_drop=True, previous_source=last.source,
-                      alert_type=ALERT_TYPE_CROSS_SOURCE)
+                      alert_type=ALERT_TYPE_CROSS_SOURCE,
+                      lifecycle_revision=lifecycle_revision)
 
 
 def _at_or_beyond(price: float, bound: float, is_drop: bool) -> bool:
@@ -572,7 +580,8 @@ async def _send_alert(session: Session, bot: Bot, search: MonitoredSearch,
                        change_pct: float | None, is_drop: bool,
                        previous_source: str | None = None,
                        alert_type: str = ALERT_TYPE_ORDINARY,
-                       target_price: float | None = None) -> None:
+                       target_price: float | None = None,
+                       lifecycle_revision: int | None = None) -> None:
     message = _build_alert_message(session, search, snapshot, previous_price,
                                    change_pct, is_drop, previous_source,
                                    target_price)
@@ -585,6 +594,33 @@ async def _send_alert(session: Session, bot: Bot, search: MonitoredSearch,
         reply_markup=_promote_markup(search),
     )
 
+    # Riverifica del ciclo di vita nella stessa transazione della
+    # scrittura del livello (review CodeRabbit PR #22): mentre si
+    # attendeva Telegram, /elimina + riattivazione (/monitora o
+    # /cerca) possono aver azzerato il livello e avanzato la
+    # lifecycle_revision. Il SELECT ... FOR UPDATE sulla riga della
+    # ricerca serializza con quegli handler (che aggiornano la stessa
+    # riga): o la riattivazione ha gia' committato e la revisione
+    # diversa fa saltare la scrittura del livello della vita
+    # precedente, o attende questo commit e poi cancella il livello
+    # appena scritto. L'AlertSent si registra comunque: il messaggio
+    # e' stato inviato davvero.
+    lifecycle_changed = False
+    if lifecycle_revision is not None:
+        current = session.execute(
+            select(MonitoredSearch)
+            .where(MonitoredSearch.id == search.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        lifecycle_changed = (
+            current is None
+            or lifecycle_revision_of(current) != lifecycle_revision)
+        if lifecycle_changed:
+            logger.info(
+                "Livello deduplicazione non fissato: ciclo di vita "
+                "cambiato durante l'invio (search_id=%s)", search.id)
+
     session.add(AlertSent(search_id=search.id, price_snapshot_id=snapshot.id,
                           alert_type=alert_type))
     # Livello gia' notificato aggiornato nella stessa transazione
@@ -595,7 +631,8 @@ async def _send_alert(session: Session, bot: Bot, search: MonitoredSearch,
     # livello resta allineato all'ultimo alert se il gate viene
     # riacceso). Resta il caveat noto: invio riuscito ma commit
     # fallito puo' produrre un duplicato.
-    _record_dedup_level(session, search, snapshot, is_drop)
+    if not lifecycle_changed:
+        _record_dedup_level(session, search, snapshot, is_drop)
     session.commit()
 
 
