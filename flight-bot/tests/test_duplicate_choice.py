@@ -29,6 +29,7 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+import auto_routes
 import bot
 from models import Base, MonitoredSearch, MonitorType, build_flight_key
 
@@ -539,7 +540,24 @@ def test_keep_promoted_saves_note_and_custom_band_text(bot_session):
     assert "weekend con lei" in edited
 
 
-def test_keep_promoted_after_demotion_does_not_repromote(bot_session):
+class _FrozenDatetime(datetime):
+    """Orologio congelato prima delle date di test per auto_routes:
+    la de-promozione ripristina la configurazione automatica usando
+    datetime.now(), quindi il test non deve dipendere dalla data
+    reale (review CodeRabbit PR #23)."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return datetime(2026, 12, 30, 12, 0, 0)
+
+
+@pytest.fixture()
+def frozen_auto_routes_clock(monkeypatch):
+    monkeypatch.setattr(auto_routes, "datetime", _FrozenDatetime)
+
+
+def test_keep_promoted_after_demotion_does_not_repromote(
+        bot_session, frozen_auto_routes_clock):
     auto = make_search(bot_session, full_monitoring=True, topic=13)
     update, context = ask_monitora(bot_session)
     _text, keyboard = reply_call(update)
@@ -590,6 +608,8 @@ def test_modifica_onto_promoted_twin_same_topic_wording(bot_session):
     assert auto.flight_key in text
     assert "stesso topic" in text
     assert "topic diversi" not in text
+    # Le fasce possono coincidere: l'avviso non le dichiara diverse.
+    assert "fasce diverse" not in text
 
 
 def test_promotion_twin_warning_same_topic_wording(bot_session):
@@ -601,3 +621,4 @@ def test_promotion_twin_warning_same_topic_wording(bot_session):
     text, _keyboard = reply_call(update)
     assert "stesso topic" in text
     assert "topic diversi" not in text
+    assert "fasce diverse" not in text

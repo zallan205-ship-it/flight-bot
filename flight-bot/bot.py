@@ -190,7 +190,7 @@ def _manual_twin_warning(session, search) -> str:
     return (f"\n⚠️ Esiste già un monitoraggio manuale gemello attivo "
             f"({twin.flight_key}) stessa rotta e stesse date: "
             f"entrambi restano attivi e possono generare alert doppi "
-            f"(fasce diverse, stesso topic dei monitoraggi manuali). "
+            f"(stesso topic dei monitoraggi manuali). "
             f"Nessuna pulizia automatica: "
             f"se non lo vuoi, elimina uno dei due con /elimina.")
 
@@ -204,9 +204,11 @@ def _duplicate_twin_warning(summary: dict) -> str:
             == MonitorType.AUTO_WEEKEND else "manuale")
     # Un promosso e una manuale condividono il topic manuale
     # (review CodeRabbit PR #23): niente promessa di topic diversi.
-    topics = ("fasce diverse, stesso topic"
+    # Niente affermazioni sulle fasce: possono coincidere (es.
+    # promosso tutto il giorno e manuale tutto il giorno).
+    topics = ("stesso topic"
               if summary.get("duplicate_twin_same_topic")
-              else "fasce e topic diversi")
+              else "topic diversi")
     return (f"\n⚠️ Avviso duplicato: esiste già un monitoraggio "
             f"{kind} gemello attivo ({twin_key}) stessa rotta e "
             f"stesse date: entrambi restano attivi e possono "
