@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
 
-from sqlalchemy import select
+from sqlalchemy import case, select
 from sqlalchemy.orm import Session
 
 from config import (
@@ -25,6 +25,29 @@ from config import (
     MIN_SAMPLES_FOR_BASELINE, GOOD_PRICE_MARGIN_PCT,
 )
 from models import MonitoredSearch, PriceSnapshot
+
+
+def _effective_red_period():
+    """Periodo rosso originale dello snapshot (Major PR #21).
+
+    Se lo snapshot porta i metadati catturati (search_departure_date
+    non NULL) vale il suo periodo, anche se NULL; solo gli snapshot
+    legacy senza metadati ricadono sul periodo corrente della
+    ricerca. Un semplice coalesce confonderebbe i due NULL.
+    """
+    return case(
+        (PriceSnapshot.search_departure_date.is_not(None),
+         PriceSnapshot.search_red_period_name),
+        else_=MonitoredSearch.red_period_name,
+    )
+
+
+def _effective_departure_date():
+    return case(
+        (PriceSnapshot.search_departure_date.is_not(None),
+         PriceSnapshot.search_departure_date),
+        else_=MonitoredSearch.departure_date,
+    )
 
 
 class PriceTier(Enum):
@@ -76,7 +99,7 @@ def _normal_baseline(session: Session, origin: str, destination: str, price: flo
         .where(
             MonitoredSearch.origin == origin,
             MonitoredSearch.destination == destination,
-            MonitoredSearch.red_period_name.is_(None),
+            _effective_red_period().is_(None),
             PriceSnapshot.scraped_at >= cutoff,
         )
     ).scalars().all()
@@ -94,8 +117,8 @@ def _red_period_baseline(session: Session, origin: str, destination: str, price:
         .where(
             MonitoredSearch.origin == origin,
             MonitoredSearch.destination == destination,
-            MonitoredSearch.red_period_name == red_period_name,
-            MonitoredSearch.departure_date >= cutoff,
+            _effective_red_period() == red_period_name,
+            _effective_departure_date() >= cutoff,
         )
     ).scalars().all()
 

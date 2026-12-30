@@ -1,4 +1,5 @@
 import asyncio
+import html
 from contextlib import asynccontextmanager
 from datetime import datetime
 
@@ -115,6 +116,21 @@ async def _search_alert_lock(session: Session, search_id: int):
 async def maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
                             new_snapshot: PriceSnapshot) -> None:
     async with _search_alert_lock(session, search.id):
+        # Rilettura dopo l'acquisizione del lock (review CodeRabbit
+        # PR #21): mentre si aspettava, /elimina o /modifica possono
+        # aver committato; expire_on_commit=False lascerebbe la
+        # valutazione sullo stato vecchio (attivita', date, baseline)
+        # e un candidato precedente al reset potrebbe ancora
+        # generare un alert obiettivo obsoleto.
+        if search in session:
+            session.expire(search)
+        if getattr(search, "active", True) is False:
+            return
+        baseline_reset_at = getattr(search, "alert_baseline_reset_at", None)
+        if (baseline_reset_at is not None
+                and new_snapshot.scraped_at is not None
+                and new_snapshot.scraped_at <= baseline_reset_at):
+            return
         await _maybe_send_alert(session, bot, search, new_snapshot)
 
 
@@ -159,7 +175,13 @@ async def _maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
     (vedi _target_alert_allowed). Se l'alert obiettivo è soppresso
     dall'anti-spam, la valutazione ordinaria/cross-source prosegue.
     """
-    previous_snapshots = session.execute(
+    # Nuova baseline dopo cambio date (/modifica, decisione Alexander
+    # 2026-12-29): solo le rilevazioni successive all'azzeramento sono
+    # base di confronto. Quelle precedenti restano per le statistiche
+    # complessive, ma un prezzo di un'altra data non deve generare
+    # alert di ribasso/rincaro ne' fissare minimi storici confrontabili.
+    baseline_reset_at = getattr(search, "alert_baseline_reset_at", None)
+    previous_query = (
         select(PriceSnapshot)
         .where(
             PriceSnapshot.search_id == search.id,
@@ -175,7 +197,11 @@ async def _maybe_send_alert(session: Session, bot: Bot, search: MonitoredSearch,
             ),
         )
         .order_by(PriceSnapshot.scraped_at.desc(), PriceSnapshot.id.desc())
-    ).scalars().all()
+    )
+    if baseline_reset_at is not None:
+        previous_query = previous_query.where(
+            PriceSnapshot.scraped_at > baseline_reset_at)
+    previous_snapshots = session.execute(previous_query).scalars().all()
 
     thresholds = load_thresholds(session)
 
@@ -258,7 +284,11 @@ def _target_alert_allowed(session: Session, search: MonitoredSearch,
     Le rilevazioni successive alla nuova (scritture concorrenti) non
     contano per il riarmo.
     """
-    last = session.execute(
+    # Solo alert obiettivo dell'era di baseline corrente: dopo un
+    # cambio date il prezzo obiettivo va rivalutato per il nuovo
+    # viaggio, non soppresso dal livello segnalato per le vecchie date.
+    baseline_reset_at = getattr(search, "alert_baseline_reset_at", None)
+    last_query = (
         select(AlertSent, PriceSnapshot)
         .join(PriceSnapshot, AlertSent.price_snapshot_id == PriceSnapshot.id)
         .where(
@@ -270,7 +300,11 @@ def _target_alert_allowed(session: Session, search: MonitoredSearch,
         # dopo un alert su snapshot precedente (CodeRabbit PR #18).
         .order_by(PriceSnapshot.scraped_at.desc(), PriceSnapshot.id.desc())
         .limit(1)
-    ).first()
+    )
+    if baseline_reset_at is not None:
+        last_query = last_query.where(
+            PriceSnapshot.scraped_at > baseline_reset_at)
+    last = session.execute(last_query).first()
     if last is None:
         return True
     _, last_snapshot = last
@@ -314,14 +348,21 @@ def _last_cross_source_alert_price(session: Session, search: MonitoredSearch) ->
     livello segnalato; considerare anche alert registrati da altri
     processi sopprime correttamente una valutazione ritardata.
     """
-    return session.execute(
+    query = (
         select(func.min(PriceSnapshot.price_eur))
         .join(AlertSent, AlertSent.price_snapshot_id == PriceSnapshot.id)
         .where(
             AlertSent.search_id == search.id,
             AlertSent.alert_type == ALERT_TYPE_CROSS_SOURCE,
         )
-    ).scalar_one_or_none()
+    )
+    # Era di baseline corrente, come per gli altri confronti: un
+    # livello segnalato per le vecchie date non sopprime la nuova.
+    baseline_reset_at = getattr(search, "alert_baseline_reset_at", None)
+    if baseline_reset_at is not None:
+        query = query.where(
+            PriceSnapshot.scraped_at > baseline_reset_at)
+    return session.execute(query).scalar_one_or_none()
 
 
 def _promote_markup(search: MonitoredSearch) -> InlineKeyboardMarkup | None:
@@ -391,6 +432,10 @@ def _build_alert_message(session: Session, search: MonitoredSearch, snapshot: Pr
         price_line,
         f"Fonte: {_source_label(snapshot.source)}",
     ]
+
+    note = getattr(search, "note", None)
+    if note:
+        lines.append(f"📝 {html.escape(note)}")
 
     if previous_source is not None:
         lines.append(

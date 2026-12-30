@@ -25,7 +25,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from enum import Enum
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from models import MonitoredSearch, PriceSnapshot
@@ -80,8 +80,7 @@ def search_history(session: Session, search: MonitoredSearch,
     deve entrare nel minimo). Lo snapshot stesso e' escluso: se e' un
     nuovo minimo, la distanza negativa lo dichiara.
     """
-    prices = session.execute(
-        select(PriceSnapshot.price_eur).where(
+    query = select(PriceSnapshot.price_eur).where(
             PriceSnapshot.search_id == search.id,
             PriceSnapshot.source == snapshot.source,
             PriceSnapshot.price_eur > 0,
@@ -93,7 +92,14 @@ def search_history(session: Session, search: MonitoredSearch,
                 ),
             ),
         )
-    ).scalars().all()
+    # Era di baseline corrente: dopo un cambio date (/modifica) il
+    # minimo delle vecchie date non classifica il prezzo nuovo. Le
+    # statistiche complessive (route_statistics) restano su tutto lo
+    # storico conservato.
+    baseline_reset_at = getattr(search, "alert_baseline_reset_at", None)
+    if baseline_reset_at is not None:
+        query = query.where(PriceSnapshot.scraped_at > baseline_reset_at)
+    prices = session.execute(query).scalars().all()
 
     if len(prices) < MIN_HISTORY_SAMPLES:
         return SearchHistory(sample_count=len(prices))
@@ -155,7 +161,11 @@ def route_statistics(session: Session, origin: str | None = None,
             MonitoredSearch.origin,
             MonitoredSearch.destination,
             PriceSnapshot.source,
-            MonitoredSearch.departure_date,
+            # Data di partenza originale dello snapshot: dopo un
+            # /modifica che sposta le date, i prezzi vecchi restano
+            # nel loro mese, non in quello nuovo (Major PR #21).
+            func.coalesce(PriceSnapshot.search_departure_date,
+                          MonitoredSearch.departure_date),
             PriceSnapshot.price_eur,
         )
         .join(MonitoredSearch, PriceSnapshot.search_id == MonitoredSearch.id)

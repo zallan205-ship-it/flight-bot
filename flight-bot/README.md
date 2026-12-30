@@ -38,6 +38,43 @@ a una ricerca, `/statistiche PSA CAG` a una rotta. Sotto 5 rilevazioni
 lo storico è dichiarato insufficiente. All'avvio il bot registra nel
 menu "/" di Telegram tutti i comandi disponibili.
 
+Gestione monitoraggi manuali/promossi: `/elenco` mostra per ciascuno i
+pulsanti Modifica/Elimina. `/elimina CHIAVE` (con conferma) disattiva un
+manuale conservando lo storico per le statistiche; un promosso torna
+automatico sulla stessa riga (se le sue date non sono nella
+configurazione automatica, viene disattivato subito come farebbe la
+sincronizzazione, storico conservato). `/modifica CHIAVE [GG-MM-AAAA
+[GG-MM-AAAA|senza-ritorno]] [andata FASCIA] [ritorno FASCIA]` cambia date
+e/o fasce orarie con la stessa chiave (la data è facoltativa: es.
+`/modifica CHIAVE andata 06:00-12:00` cambia solo la fascia,
+`/modifica CHIAVE senza-ritorno` toglie solo il ritorno): il cambio date
+azzera la baseline degli alert (i prezzi delle vecchie date restano per
+le statistiche, attribuiti alle loro date originali, ma non generano
+confronti), il cambio sola fascia mantiene la continuità.
+Ricreare con `/monitora` la stessa configurazione di un monitoraggio
+eliminato riattiva la stessa riga (storico e limite giornaliero SerpApi
+conservati, fasce orarie azzerate come in una nuova creazione).
+`/elimina`, `/modifica`, i loro pulsanti in `/elenco` e la riattivazione
+via `/monitora` sono disponibili solo nel gruppo configurato;
+`/elenco` e la creazione di un nuovo monitoraggio con `/monitora` non
+hanno questo vincolo. Ogni monitoraggio può avere
+una nota libera (`/monitora ... nota testo`, `/modifica CHIAVE nota
+testo`, `nota rimuovi` la cancella), mostrata in `/elenco` e negli
+alert. `/cerca` e `/modifica` senza argomenti (come toccandoli dal menu
+"/") avviano procedure guidate a pulsanti: aeroporti frequenti o codice
+IATA scritto a mano, calendario inline con navigazione mesi (giorni
+passati non selezionabili, ritorno non prima dell'andata, sola andata),
+fasce orarie a pulsanti; la /cerca guidata mostra riepilogo e chiede
+conferma prima di cercare, mentre le modifiche guidate si salvano
+subito a ogni scelta. Le forme testuali restano invariate. Quando una
+guidata chiede testo libero (codice IATA, nota) manda un prompt con
+risposta forzata (ForceReply selettivo, con menzione di chi ha
+premuto il pulsante) e accetta solo la risposta a
+quel messaggio: cosi' funziona anche con la privacy mode attiva nei
+gruppi (Telegram consegna al bot le risposte ai suoi messaggi) e un
+testo libero o una risposta a un prompt vecchio non viene scambiato
+per l'input corrente.
+
 Fonti prezzi (decisione 2026-12-18): weekend automatici PSA-CAG Ryanair
 con fallback Google Flights (`fast-flights`); `/cerca` Ryanair con
 fallback SerpApi; monitoraggi manuali su altre tratte SerpApi (piano

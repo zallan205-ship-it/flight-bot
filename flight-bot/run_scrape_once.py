@@ -48,6 +48,28 @@ def scrape_filters(search):
     }
 
 
+def _lock_search_if_unchanged(session, search, fingerprint):
+    """Blocca la riga e riverifica l'impronta prima del commit.
+
+    Senza lock resta una finestra tra rilettura e commit in cui una
+    /modifica o /elimina concorrente puo' committare e lo snapshot
+    vecchio finisce sulla configurazione nuova (review CodeRabbit
+    PR #21). SELECT ... FOR UPDATE (PostgreSQL in produzione; su
+    SQLite e' un no-op) tiene la riga fino al commit/rollback della
+    transazione. Ritorna la ricerca bloccata, o None se cambiata
+    (transazione da annullare a cura del chiamante).
+    """
+    from scheduler import _search_fingerprint
+    locked = (session.query(MonitoredSearch)
+              .filter_by(id=search.id)
+              .populate_existing()
+              .with_for_update()
+              .first())
+    if locked is None or _search_fingerprint(locked) != fingerprint:
+        return None
+    return locked
+
+
 async def main():
     # Come main.py: crea/migra lo schema (es. colonna alert_sent.alert_type)
     # prima di scrivere snapshot/alert, anche se il servizio non e' mai partito
@@ -62,11 +84,29 @@ async def main():
         print(f"Testo {len(searches)} monitoraggi...\n")
 
         for search in searches:
+            # Rilettura da DB prima del controllo: senza refresh,
+            # una disattivazione committata da un'altra sessione
+            # durante lo scraping precedente non si vedrebbe (gli
+            # oggetti caricati restano in cache se non c'e' stato un
+            # rollback a scadere tutto) e lo snapshot finirebbe
+            # nello storico di un monitoraggio eliminato (review
+            # CodeRabbit PR #21). Il lock finale copre i cambi
+            # durante lo scraping di questa ricerca.
+            session.refresh(search)
+            if not search.active:
+                print(f"  Monitoraggio disattivato, salto: {search.flight_key}")
+                continue
             days_before = (search.departure_date.date()
                            - datetime.now().date()).days
             print(f"- {search.flight_key}: {search.origin} -> {search.destination}, "
                   f"andata {search.departure_date:%d/%m/%Y}...")
 
+            # Impronta prima dello scraping: se /modifica o /elimina
+            # committano mentre lo scraper e' in volo, il risultato
+            # vecchio va scartato, non salvato sulle nuove date
+            # (review CodeRabbit PR #21, come nello scheduler).
+            from scheduler import _search_fingerprint
+            fingerprint = _search_fingerprint(search)
             try:
                 result = scrape_google(
                     search.origin, search.destination,
@@ -82,12 +122,21 @@ async def main():
                 continue
 
             print(f"  Trovato: {result.price_eur}€ alle {result.departure_time}")
+            search = _lock_search_if_unchanged(session, search, fingerprint)
+            if search is None:
+                session.rollback()
+                print("  Risultato scartato: monitoraggio modificato o "
+                      "eliminato durante lo scraping.")
+                continue
 
             from models import PriceSnapshot
             snapshot = PriceSnapshot(
                 search_id=search.id, source="google_flights",
                 price_eur=result.price_eur, days_before_departure=days_before,
                 departure_time=result.departure_time, return_time=result.return_time,
+                search_departure_date=search.departure_date,
+                search_return_date=search.return_date,
+                search_red_period_name=search.red_period_name,
             )
             session.add(snapshot)
             session.commit()

@@ -399,6 +399,39 @@ def _apply_windows(search: MonitoredSearch, combination: Combination) -> None:
         if return_leg.latest_minute is not None else None)
 
 
+def restore_configured_windows(session, search: MonitoredSearch,
+                               horizon_weeks: int) -> bool:
+    """Ripristina le fasce automatiche configurate su una ricerca.
+
+    Alla de-promozione di un promosso con fascia esplicita (/modifica)
+    azzerare solo explicit_window_override lascerebbe in vigore la
+    fascia del promosso fino alla sync successiva (review CodeRabbit
+    PR #21): qui la combinazione configurata corrispondente viene
+    riapplicata subito. La corrispondenza e' sulla coppia esatta di
+    date generata dalla configurazione nell'orizzonte, non sui soli
+    giorni della settimana: un sabato->lunedi' di nove giorni non e'
+    la combinazione automatica (ritorno due giorni dopo) e la sync
+    lo disattiverebbe senza avvisare (review CodeRabbit PR #21).
+    Ritorna False se nessuna combinazione generata corrisponde
+    (date fuori configurazione o senza ritorno).
+    """
+    if search.return_date is None:
+        return False
+    config = load_config(session)
+    for combination in generate_combinations(config, horizon_weeks):
+        if (combination.origin, combination.destination) != \
+                (search.origin, search.destination):
+            continue
+        if combination.departure_date.date() != \
+                search.departure_date.date():
+            continue
+        if combination.return_date.date() != search.return_date.date():
+            continue
+        _apply_windows(search, combination)
+        return True
+    return False
+
+
 def sync_auto_searches(session, config, horizon_weeks: int, topic_by_route,
                        now: datetime | None = None,
                        red_period_finder=None) -> dict[str, int]:
@@ -462,7 +495,12 @@ def sync_auto_searches(session, config, horizon_weeks: int, topic_by_route,
             if not search.full_monitoring:
                 search.telegram_topic_id = topic_by_route[
                     (combination.origin, combination.destination)]
-        _apply_windows(search, combination)
+        # Fascia esplicita di un promosso (/modifica): la sync non la
+        # sovrascrive con quella automatica (review CodeRabbit PR
+        # #21). Senza override, comportamento invariato.
+        if not (search.full_monitoring
+                and getattr(search, "explicit_window_override", False)):
+            _apply_windows(search, combination)
         search.active = True
 
     today = now.date()

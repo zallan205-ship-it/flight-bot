@@ -91,3 +91,191 @@ def test_main_initializes_schema_before_opening_session(monkeypatch):
     asyncio.run(run_scrape_once.main())
 
     assert calls == ["init_db", "session", "close"]
+
+
+def _scrape_db(tmp_path):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from models import Base, MonitoredSearch, build_flight_key
+    from datetime import datetime
+    engine = create_engine(f"sqlite:///{tmp_path / 'scrape.db'}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    session = factory()
+    search = MonitoredSearch(
+        origin="PSA", destination="CAG",
+        departure_date=datetime(2027, 2, 6),
+        return_date=datetime(2027, 2, 7),
+        monitor_type=MonitorType.MANUAL, telegram_topic_id=13,
+        full_monitoring=True, active=True)
+    session.add(search)
+    session.flush()
+    search.flight_key = build_flight_key(search)
+    session.commit()
+    return engine, factory, session, search
+
+
+def test_lock_search_if_unchanged_discards_stale_result(tmp_path):
+    """Terzo giro CodeRabbit: lock riga + impronta prima del commit;
+    una modifica committata da altra sessione fa scartare il risultato."""
+    from scheduler import _search_fingerprint
+    from models import bump_lifecycle_revision
+    engine, factory, session, search = _scrape_db(tmp_path)
+    fingerprint = _search_fingerprint(search)
+    # Invariato: riga bloccata e restituita.
+    locked = run_scrape_once._lock_search_if_unchanged(
+        session, search, fingerprint)
+    assert locked is not None and locked.id == search.id
+    session.rollback()
+    # Elimina committata da un'altra sessione durante lo scraping.
+    other = factory()
+    from models import MonitoredSearch
+    row = other.query(MonitoredSearch).filter_by(id=search.id).first()
+    row.active = False
+    bump_lifecycle_revision(row)
+    other.commit()
+    other.close()
+    assert run_scrape_once._lock_search_if_unchanged(
+        session, search, fingerprint) is None
+    session.rollback()
+    session.close()
+    engine.dispose()
+
+
+def test_main_discards_snapshot_when_modified_during_scrape(
+        tmp_path, monkeypatch):
+    """Scarto dedicato in run_scrape_once: niente snapshot ne' alert
+    se il monitoraggio cambia mentre lo scraper e' in volo."""
+    import asyncio
+    from models import MonitoredSearch, PriceSnapshot, bump_lifecycle_revision
+    engine, factory, session, search = _scrape_db(tmp_path)
+    session.close()
+    alerts_sent = []
+
+    def fake_scrape(*_args, **_kwargs):
+        other = factory()
+        row = other.query(MonitoredSearch).filter_by(id=search.id).first()
+        row.active = False
+        bump_lifecycle_revision(row)
+        other.commit()
+        other.close()
+        return SimpleNamespace(price_eur=50.0, departure_time=None,
+                               return_time=None)
+
+    async def fake_alert(*_args, **_kwargs):
+        alerts_sent.append(True)
+
+    monkeypatch.setattr(run_scrape_once, "init_db", lambda: None)
+    monkeypatch.setattr(run_scrape_once, "SessionLocal", factory)
+    monkeypatch.setattr(run_scrape_once, "Bot", lambda token: object())
+    monkeypatch.setattr(run_scrape_once, "scrape_google", fake_scrape)
+    monkeypatch.setattr(run_scrape_once, "maybe_send_alert", fake_alert)
+    asyncio.run(run_scrape_once.main())
+    check = factory()
+    assert check.query(PriceSnapshot).count() == 0
+    assert alerts_sent == []
+    check.close()
+    engine.dispose()
+
+
+def test_main_skips_search_deactivated_before_its_turn(
+        tmp_path, monkeypatch):
+    """Quarto giro CodeRabbit: il rollback di un risultato scartato
+    scade gli oggetti caricati; una ricerca disattivata nel frattempo
+    va saltata prima dello scraping, senza snapshot nello storico."""
+    import asyncio
+    from datetime import datetime
+    from models import (MonitoredSearch, PriceSnapshot,
+                        bump_lifecycle_revision, build_flight_key)
+    engine, factory, session, search = _scrape_db(tmp_path)
+    second = MonitoredSearch(
+        origin="CAG", destination="PSA",
+        departure_date=datetime(2027, 2, 13),
+        return_date=datetime(2027, 2, 14),
+        monitor_type=MonitorType.MANUAL, telegram_topic_id=13,
+        full_monitoring=True, active=True)
+    session.add(second)
+    session.flush()
+    second.flight_key = build_flight_key(second)
+    session.commit()
+    session.close()
+    scrape_calls = []
+
+    def fake_scrape(*_args, **_kwargs):
+        scrape_calls.append(True)
+        other = factory()
+        for row in other.query(MonitoredSearch).all():
+            row.active = False
+            bump_lifecycle_revision(row)
+        other.commit()
+        other.close()
+        return SimpleNamespace(price_eur=50.0, departure_time=None,
+                               return_time=None)
+
+    async def fake_alert(*_args, **_kwargs):
+        raise AssertionError("nessun alert atteso")
+
+    monkeypatch.setattr(run_scrape_once, "init_db", lambda: None)
+    monkeypatch.setattr(run_scrape_once, "SessionLocal", factory)
+    monkeypatch.setattr(run_scrape_once, "Bot", lambda token: object())
+    monkeypatch.setattr(run_scrape_once, "scrape_google", fake_scrape)
+    monkeypatch.setattr(run_scrape_once, "maybe_send_alert", fake_alert)
+    asyncio.run(run_scrape_once.main())
+    # Prima ricerca scartata (modificata in volo), seconda saltata
+    # senza nemmeno scrapare.
+    assert len(scrape_calls) == 1
+    check = factory()
+    assert check.query(PriceSnapshot).count() == 0
+    check.close()
+    engine.dispose()
+
+
+def test_main_refreshes_search_deactivated_without_rollback(
+        tmp_path, monkeypatch):
+    """Quinto giro CodeRabbit: disattivazione da altra sessione senza
+    rollback intermedio: il refresh prima del controllo active deve
+    far saltare la seconda ricerca senza scrapparla."""
+    import asyncio
+    from datetime import datetime
+    from models import (
+        MonitoredSearch, PriceSnapshot, bump_lifecycle_revision,
+        build_flight_key)
+    engine, factory, session, search = _scrape_db(tmp_path)
+    second = MonitoredSearch(
+        origin="CAG", destination="PSA",
+        departure_date=datetime(2027, 2, 13),
+        return_date=datetime(2027, 2, 14),
+        monitor_type=MonitorType.MANUAL, telegram_topic_id=13,
+        full_monitoring=True, active=True)
+    session.add(second)
+    session.flush()
+    second.flight_key = build_flight_key(second)
+    session.commit()
+    session.close()
+    scrape_calls = []
+
+    def fake_scrape(*_args, **_kwargs):
+        scrape_calls.append(True)
+        other = factory()
+        row = other.query(MonitoredSearch).filter_by(
+            id=second.id).first()
+        row.active = False
+        bump_lifecycle_revision(row)
+        other.commit()
+        other.close()
+        return None  # nessun risultato: nessun rollback
+
+    async def fake_alert(*_args, **_kwargs):
+        raise AssertionError("nessun alert atteso")
+
+    monkeypatch.setattr(run_scrape_once, "init_db", lambda: None)
+    monkeypatch.setattr(run_scrape_once, "SessionLocal", factory)
+    monkeypatch.setattr(run_scrape_once, "Bot", lambda token: object())
+    monkeypatch.setattr(run_scrape_once, "scrape_google", fake_scrape)
+    monkeypatch.setattr(run_scrape_once, "maybe_send_alert", fake_alert)
+    asyncio.run(run_scrape_once.main())
+    assert len(scrape_calls) == 1
+    check = factory()
+    assert check.query(PriceSnapshot).count() == 0
+    check.close()
+    engine.dispose()

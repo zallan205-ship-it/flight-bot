@@ -377,7 +377,8 @@ def _search_fingerprint(search: MonitoredSearch) -> tuple:
     Se /automatiche cambia fasce (o disattiva) la ricerca mentre lo
     scraper e' in volo, il risultato appartiene alla vecchia fascia e
     va scartato: _store_result confronta questa impronta con lo stato
-    committato prima di salvare/alertare.
+    committato prima di salvare/alertare. Lo stesso vale per
+    /elimina e /modifica (date, fasce, baseline) sui manuali/promossi.
     """
     fields = (
         "active", "origin", "destination", "departure_date", "return_date",
@@ -385,6 +386,12 @@ def _search_fingerprint(search: MonitoredSearch) -> tuple:
         "earliest_return_hour", "latest_return_hour",
         "earliest_departure_minute", "latest_departure_minute",
         "earliest_return_minute", "latest_return_minute",
+        "alert_baseline_reset_at",
+        # Promozione/de-promozione e revisione ciclo di vita: un
+        # risultato partito prima di elimina/de-promozione/riattiva
+        # va scartato anche se la configurazione torna identica
+        # (review CodeRabbit PR #21).
+        "full_monitoring", "lifecycle_revision",
     )
     return tuple(getattr(search, field, None) for field in fields)
 
@@ -475,6 +482,12 @@ async def _store_result(session, bot: Bot, search: MonitoredSearch, result,
             search.departure_date.date() - datetime.now().date()).days,
         departure_time=result.departure_time,
         return_time=result.return_time,
+        # Metadati immutabili: statistiche/baseline/calibrazione
+        # attribuiscono lo snapshot a queste date/periodo anche se
+        # /modifica sposta poi il monitoraggio (Major PR #21).
+        search_departure_date=search.departure_date,
+        search_return_date=search.return_date,
+        search_red_period_name=getattr(search, "red_period_name", None),
     )
     session.add(snapshot)
     session.commit()

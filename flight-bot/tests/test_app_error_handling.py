@@ -141,7 +141,8 @@ class TestCercaSuccessIsUnchanged:
         reply, mock_search = _run_cerca(ONE_WAY_ARGS, return_value=options)
 
         mock_search.assert_called_once_with(
-            "PSA", "CAG", datetime(2026, 12, 25), None, max_results=bot.SEARCH_MAX_OPTIONS)
+            "PSA", "CAG", datetime(2026, 12, 25), None,
+            max_results=bot.SEARCH_MAX_OPTIONS, fascia=None)
         texts = _texts(reply)
         assert texts[0] == SEARCHING_MESSAGE
         assert texts[1] == "Voli senza scali PSA → CAG, 25/12/2026 — scegline uno da monitorare:"
@@ -160,7 +161,7 @@ class TestCercaSuccessIsUnchanged:
 
         mock_search.assert_called_once_with(
             "PSA", "CAG", datetime(2026, 12, 25), datetime(2026, 12, 31),
-            max_results=bot.SEARCH_MAX_OPTIONS)
+            max_results=bot.SEARCH_MAX_OPTIONS, fascia=None)
         texts = _texts(reply)
         assert texts[1] == ("Voli senza scali PSA → CAG, 25/12/2026 - 31/12/2026 "
                             "— scegline uno da monitorare:")
