@@ -408,7 +408,10 @@ def test_modify_window_only_keeps_baseline(session):
     summary = bot._modify_search(session, search, changes, now=BASE_TIME)
     session.commit()
     assert summary == {"dates_changed": False, "windows_changed": True,
-                       "note_changed": False}
+                       "note_changed": False,
+                       "duplicate_twin_key": None,
+                       "duplicate_twin_type": None,
+                       "duplicate_twin_same_topic": False}
     assert search.alert_baseline_reset_at is None  # continuità
     assert search.earliest_departure_minute == 360
     assert search.latest_departure_minute == 720
