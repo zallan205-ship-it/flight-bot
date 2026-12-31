@@ -179,6 +179,16 @@ def _seed_row(session, source: str, *, cycle_id: str | None,
             CheckEvent.cycle_id.is_(None),
             CheckEvent.cycle_id != cycle_id))
     pointer = query.scalar() or 0
+    if cycle_id is not None:
+        # Un evento manuale puo' avere id maggiore di quelli del
+        # ciclo corrente: il puntatore non deve saltarli.
+        first_current = session.query(func.min(CheckEvent.id)).filter(
+            CheckEvent.source == source,
+            CheckEvent.operation
+            == check_events.OPERATION_SCHEDULED,
+            CheckEvent.cycle_id == cycle_id).scalar()
+        if first_current is not None:
+            pointer = min(pointer, first_current - 1)
     row = ProviderHealth(
         source=source, state=PROVIDER_STATE_OK, since=now_utc,
         consecutive_failures=0, last_evaluated_event_id=pointer)
@@ -282,11 +292,14 @@ def _evaluate_cycle_source(session, row: ProviderHealth, *,
             latest = max(blocked, key=lambda event: event.id)
             row.last_kind = _clean_kind(latest.kind)
             row.last_status_code = latest.status_code
+            # Un ciclo solo-bloccato non e' un errore tecnico:
+            # azzera la serie anche se gia' blocked, altrimenti
+            # errori separati da blocchi si sommerebbero.
+            row.consecutive_failures = 0
             if row.state != PROVIDER_STATE_BLOCKED:
                 row.state = PROVIDER_STATE_BLOCKED
                 row.since = first_at
                 row.streak_started_at = first_at
-                row.consecutive_failures = 0
                 searches = {event.search_id for event in blocked
                             if event.search_id is not None}
                 _queue(row, (
@@ -300,6 +313,8 @@ def _evaluate_cycle_source(session, row: ProviderHealth, *,
                     "sblocca: nessun alert ricorrente. Le altre "
                     "fonti restano attive secondo le loro tratte. "
                     "Dettagli in /stato."))
+            else:
+                row.streak_started_at = row.since
             continue
 
         if not errors:
@@ -334,6 +349,11 @@ def _evaluate_cycle_source(session, row: ProviderHealth, *,
                 f"in errore).\n"
                 "Il monitoraggio continua automaticamente; ti "
                 "avviso al ripristino. Dettagli in /stato."))
+        elif row.state == PROVIDER_STATE_BLOCKED:
+            # Sotto soglia il blocco consenso gia' annunciato
+            # resta lo stato: degradarlo farebbe perdere la
+            # notifica di sblocco e duplicare quella d'ingresso.
+            pass
         else:
             row.state = PROVIDER_STATE_DEGRADED
             row.since = row.streak_started_at

@@ -493,3 +493,81 @@ class TestSchedulerWiring:
                              side_effect=RuntimeError("db giu'")):
             asyncio.run(scheduler._update_provider_health(bot, "c1"))
         bot.send_message.assert_not_awaited()
+
+
+class TestReviewRegressions:
+    def test_seed_pointer_does_not_skip_current_cycle(self, session):
+        # Primo ciclo dopo il deploy: un evento manuale con id
+        # maggiore non deve far saltare l'auth del ciclo corrente.
+        add_event(session, "serpapi", "error", cycle="c1", kind="auth",
+                  status=401)
+        add_event(session, "serpapi", "error", kind="http", status=500,
+                  operation="manual_cerca")
+        notes = evaluate(session, cycle="c1")
+        assert any("Guasto provider: SerpApi" in text
+                   for _source, text in notes)
+        assert row(session, "serpapi").state == "down"
+
+    def test_blocked_error_success_still_notifies_recovery(self, session):
+        add_event(session, "google_flights", "blocked", cycle="c1",
+                  kind="consent_required")
+        assert len(evaluate(session, cycle="c1")) == 1
+        add_event(session, "google_flights", "error", cycle="c2",
+                  kind="http", status=500)
+        assert evaluate(session, cycle="c2") == []
+        state = row(session, "google_flights")
+        assert (state.state, state.consecutive_failures) == ("blocked", 1)
+        add_event(session, "google_flights", "price", cycle="c3")
+        notes = evaluate(session, cycle="c3")
+        assert "Google Flights di nuovo raggiungibile" in notes[0][1]
+
+    def test_blocked_error_blocked_no_duplicate_entry(self, session):
+        add_event(session, "google_flights", "blocked", cycle="c1",
+                  kind="consent_required")
+        assert len(evaluate(session, cycle="c1")) == 1
+        add_event(session, "google_flights", "error", cycle="c2",
+                  kind="http", status=500)
+        assert evaluate(session, cycle="c2") == []
+        add_event(session, "google_flights", "blocked", cycle="c3",
+                  kind="consent_required")
+        assert evaluate(session, cycle="c3") == []
+        state = row(session, "google_flights")
+        assert (state.state, state.consecutive_failures) == ("blocked", 0)
+        # Un singolo errore dopo il blocco non somma col precedente.
+        add_event(session, "google_flights", "error", cycle="c4",
+                  kind="http", status=500)
+        assert evaluate(session, cycle="c4") == []
+        assert row(session, "google_flights").state == "blocked"
+
+    def test_failed_send_defers_same_provider_only(self):
+        sent = []
+
+        async def send(chat_id, text):
+            if text == "guasto":
+                raise RuntimeError("telegram giu'")
+            sent.append(text)
+
+        bot = MagicMock(send_message=AsyncMock(side_effect=send))
+        notes = [("ryanair", "guasto"), ("ryanair", "ripristino"),
+                 ("google_flights", "altro")]
+        with patch.object(scheduler, "SessionLocal",
+                          return_value=MagicMock()), \
+                patch.object(scheduler.provider_health, "evaluate",
+                             return_value=notes), \
+                patch.object(scheduler.provider_health,
+                             "mark_notification_sent",
+                             return_value=True):
+            asyncio.run(scheduler._update_provider_health(bot, "c1"))
+        assert sent == ["altro"]
+
+    def test_quota_lookup_and_evaluation_share_timestamp(self):
+        with patch.object(scheduler, "SessionLocal",
+                          return_value=MagicMock()), \
+                patch.object(scheduler.quota_manager,
+                             "usage_from_session",
+                             return_value={"month": 7}) as usage, \
+                patch.object(scheduler.provider_health, "evaluate",
+                             return_value=[]) as evaluate_mock:
+            scheduler._evaluate_provider_health_sync("c1")
+        assert usage.call_args.kwargs["now"] is \
+            evaluate_mock.call_args.kwargs["now_local"]

@@ -205,10 +205,15 @@ def _evaluate_provider_health_sync(cycle_id: str):
     """Valutazione salute provider su sessione propria (thread worker)."""
     session = SessionLocal()
     try:
-        quota_used = quota_manager.usage_from_session(session)["month"]
+        # Un solo istante locale per conteggio e marcatori quota:
+        # a cavallo di mese non devono descrivere mesi diversi.
+        now_local = datetime.now()
+        quota_used = quota_manager.usage_from_session(
+            session, now=now_local)["month"]
         return provider_health.evaluate(
             session, cycle_id=cycle_id, quota_used_month=quota_used,
-            quota_month_limit=SERPAPI_MONTHLY_LIMIT)
+            quota_month_limit=SERPAPI_MONTHLY_LIMIT,
+            now_local=now_local)
     finally:
         session.close()
 
@@ -239,13 +244,18 @@ async def _update_provider_health(bot: Bot, cycle_id: str) -> None:
             "Valutazione salute provider fallita: ciclo completato, "
             "riprovo al prossimo ciclo")
         return
+    deferred: set[str] = set()
     for source, text in notifications:
+        if source in deferred:
+            continue  # ordine per provider: niente sorpassi
         if not await _send_provider_notification(bot, source, text):
+            deferred.add(source)
             continue
         try:
             await asyncio.to_thread(
                 _mark_provider_notification_sent_sync, source, text)
         except Exception:
+            deferred.add(source)
             logger.exception(
                 "Marcatura notifica salute provider inviata fallita "
                 "(source=%s): potrebbe ripetersi al prossimo ciclo",
