@@ -33,7 +33,11 @@ con il cambio date (`/modifica`, nuova baseline) e alla riattivazione
 di un monitoraggio eliminato; le soppressioni sono loggate, senza
 messaggi Telegram.
 `/soglie` mostra la configurazione, `/soglie calo 7,5` / `/soglie
-obiettivo 45` la modificano, `/soglie reset` ripristina i default. Solo
+obiettivo 45` la modificano, `/soglie salute 2` imposta i cicli
+consecutivi senza successi prima dell'alert guasto provider (1-10)
+e `/soglie quota 80` la percentuale del tetto mensile interno
+SerpApi per l'avviso quota (50-100), `/soglie reset` ripristina i
+default. Solo
 nel gruppo configurato; configurazione persistente su DB. Gli alert
 delle ricerche automatiche non promosse hanno il pulsante "⭐ Promuovi",
 che le trasforma in monitoraggio completo come `/monitora CHIAVE`.
@@ -50,8 +54,9 @@ menu "/" di Telegram tutti i comandi disponibili.
 
 Salute del bot: `/stato` (solo gruppo configurato) mostra avvio del
 processo, ultimo e prossimo ciclo di controllo, ricerche attive
-(automatiche/promosse/manuali), ultimo controllo vero per fonte e
-ultimo prezzo rilevato, ricerche in errore consecutivo (contatori in
+(automatiche/promosse/manuali), ultimo controllo vero per fonte,
+stato provider persistito (ok/degradato/guasto/bloccato) e ultimo
+prezzo rilevato, ricerche in errore consecutivo (contatori in
 memoria, azzerati a ogni riavvio), quota SerpApi interna usata/residua e
 ultimo alert inviato. Ogni tentativo di provider (ciclo automatico e
 `/cerca`) lascia una riga nel registro esiti `check_event`
@@ -60,6 +65,24 @@ scrittura best-effort isolata, retention 90 giorni con prune nel job
 giornaliero delle 03:00, tabella additive (rollback = drop). `/stato`
 mostra per fonte ultimo controllo riuscito, ultimo fallimento,
 conteggi esiti e fallimenti per tipo delle ultime 24 ore.
+Notifiche guasto/ripristino per provider (sostituiscono il vecchio
+alert amministrativo generico): a fine ciclo la macchina a stati
+persistita `provider_health` (tabella additive, rollback = drop +
+rimozione righe `health_cycles`/`quota_warning_pct` da
+`alert_config`) valuta gli eventi del registro. Ryanair/Google:
+guasto dopo 2 cicli consecutivi senza successi e con almeno un
+errore tecnico (soglia `/soglie salute`), una sola notifica con
+fonte/kind/status/ricerche coinvolte e una al ripristino (primo
+ciclo con un successo). Google bloccato dal consenso e' uno stato
+noto distinto: una notifica all'ingresso e una all'uscita, mai
+ricorrente, e al deploy lo stato viene seminato dal registro cosi'
+il blocco gia' noto non genera un alert nuovo. SerpApi: errore
+auth/config immediato, altri errori tecnici dopo 3 tentativi
+definitivi senza successi; avviso quota mensile alla soglia
+`/soglie quota` (default 80%) una volta al mese e avviso a
+esaurimento, senza avviso orario ne' messaggio di ripristino. Un
+invio Telegram fallito resta in attesa su DB e si ritenta al ciclo
+successivo senza duplicare la transizione.
 Il primo ciclo di controllo parte 5 minuti dopo l'avvio del processo
 (non dopo l'intero intervallo di 180 minuti), cosi' un deploy non apre
 una finestra cieca di 3 ore; i cicli seguenti restano ogni 180 minuti.
@@ -132,6 +155,7 @@ alert_thresholds.py # soglie alert configurabili (default, validazione, DB)
 history.py       # analisi storica prezzi (minimo, convenienza, statistiche)
 health.py        # salute bot per /stato (aggregazioni, stato processo)
 check_events.py  # registro esiti controlli provider (collector, retention)
+provider_health.py # stati provider e notifiche guasto/ripristino/quota
 models.py         # schema DB (SQLAlchemy)
 db.py              # connessione/sessione DB
 scrapers/

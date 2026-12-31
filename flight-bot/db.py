@@ -34,7 +34,7 @@ def init_db():
     """Crea le tabelle se non esistono già. Da chiamare una volta al primo avvio.
 
     Oltre a create_all (che crea anche le tabelle additive nuove,
-    es. auto_route_config e check_event), aggiunge in modo
+    es. auto_route_config, check_event e provider_health), aggiunge in modo
     idempotente le colonne
     elencate in _ADDITIVE_COLUMNS se le tabelle esistono gia' senza.
     """

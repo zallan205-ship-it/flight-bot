@@ -50,15 +50,14 @@ def _fresh_scrape_runner(monkeypatch):
 def _reset_scheduler_failure_state(monkeypatch):
     """
     Lo stato dei fallimenti consecutivi dello scheduler e' a livello di modulo (in memoria):
-    senza reset filtrerebbe da un test all'altro e farebbe scattare l'alert amministrativo
-    "a caso". Import pigro: scheduler richiede variabili d'ambiente solo i test che lo
+    senza reset filtrerebbe da un test all'altro e falserebbe i
+    contatori cronici di /stato. Import pigro: scheduler richiede variabili d'ambiente solo i test che lo
     importano le impostano.
     """
     def _clear():
         module = sys.modules.get("scheduler")
         if module is not None:
             module._consecutive_failures.clear()
-            module._admin_alert_sent = False
     _clear()
     # Nessun test deve chiamare davvero Ryanair: la fonte primaria e'
     # disattivata di default, i test dedicati la mockano esplicitamente.

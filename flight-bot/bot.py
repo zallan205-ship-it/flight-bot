@@ -37,12 +37,15 @@ Comandi Telegram per la gestione dei monitoraggi.
 
   /soglie
       Mostra le soglie alert (calo, rincaro, calo forte cross-source,
-      ripetizione deduplicazione, prezzo obiettivo). Con argomenti le
-      modifica, es.
+      ripetizione deduplicazione, prezzo obiettivo) e salute
+      provider (cicli senza successi prima dell'alert guasto, avviso
+      quota SerpApi %). Con argomenti le modifica, es.
       /soglie calo 5
       /soglie ripetizione 2  (0 = deduplicazione spenta)
       /soglie obiettivo 50
-      /soglie reset  (ripristina i default 5/5/20/2/50)
+      /soglie salute 2  (cicli guasto provider, 1-10)
+      /soglie quota 80  (avviso quota SerpApi mensile %, 50-100)
+      /soglie reset  (ripristina i default 5/5/20/2/50/2/80)
       Solo nel gruppo configurato (TELEGRAM_CHAT_ID).
 
   /statistiche
@@ -55,9 +58,10 @@ Comandi Telegram per la gestione dei monitoraggi.
       Salute del bot: avvio processo, ultimo e prossimo ciclo di
       controllo, ricerche attive, ultimo controllo vero per fonte dal
       registro esiti check_event (riuscito/fallimento, conteggi 24h,
-      fallimenti per tipo) e ultimo prezzo rilevato, ricerche in
-      errore consecutivo, quota SerpApi residua, ultimo alert. Solo
-      nel gruppo configurato.
+      fallimenti per tipo), stato provider ok/degradato/guasto/
+      bloccato e ultimo prezzo rilevato, ricerche in errore
+      consecutivo, quota SerpApi residua, ultimo alert. Solo nel
+      gruppo configurato.
 
   Pulsante "⭐ Promuovi" negli alert automatici: promuove la ricerca a
   monitoraggio completo, come /monitora CHIAVE.
@@ -85,7 +89,7 @@ from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
                           ContextTypes, MessageHandler, filters)
 
 from config import (
-    ADMIN_ALERT_FAILURE_THRESHOLD, AUTO_ROUTES, SERPAPI_HOURLY_LIMIT,
+    AUTO_ROUTES, CHRONIC_FAILURE_THRESHOLD, SERPAPI_HOURLY_LIMIT,
     SERPAPI_MONTHLY_LIMIT,
     TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TOPIC_MANUAL,
     SEARCH_MAX_OPTIONS, SEARCH_TIME_WINDOW_HOURS, WEEKENDS_HORIZON_TO_TRACK,
@@ -2496,6 +2500,10 @@ SOGLIE_USAGE = (
     "se il prezzo migliora il livello già notificato di almeno questa "
     "percentuale, o dopo un rimbalzo del 10% (default 2, 0 = spenta)\n"
     "/soglie obiettivo 50 — alert immediato a prezzo <= obiettivo € (default 50)\n"
+    "/soglie salute 2 — cicli consecutivi senza successi prima "
+    "dell'alert guasto provider (default 2, da 1 a 10)\n"
+    "/soglie quota 80 — avviso quota SerpApi mensile a questa % del "
+    "tetto interno (default 80, da 50 a 100)\n"
     "/soglie reset — ripristina i default\n"
     "Valori con virgola ammessi, es. /soglie calo 7,5"
 )
@@ -2550,7 +2558,8 @@ async def soglie(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if key is None:
             await update.message.reply_text(
                 f"⚠️ Soglia non valida: '{args[0]}'. "
-                f"Usa: calo, rincaro, cross, ripetizione, obiettivo.\n\n{SOGLIE_USAGE}")
+                f"Usa: calo, rincaro, cross, ripetizione, obiettivo, "
+                f"salute, quota.\n\n{SOGLIE_USAGE}")
             return
 
         try:
@@ -2670,7 +2679,8 @@ async def stato(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     Solo nel gruppo configurato, come /automatiche e /soglie. Sola
     lettura: ultimo controllo vero per fonte dal registro esiti
-    check_event (retention 90 giorni) e ultimo prezzo, contatori
+    check_event (retention 90 giorni), stato provider persistito e
+    ultimo prezzo, contatori
     errori in memoria, quota SerpApi, ultimo alert, avvio e cicli
     dal processo corrente.
     """
@@ -2717,7 +2727,7 @@ def _stato_text(started_at, last_started, last_finished, next_cycle,
             last_cycle_finished_at=last_finished,
             next_cycle=next_cycle,
             failures=failures,
-            chronic_threshold=ADMIN_ALERT_FAILURE_THRESHOLD,
+            chronic_threshold=CHRONIC_FAILURE_THRESHOLD,
         )
         return health.format_health(report, now_utc=now_utc)
     finally:

@@ -12,21 +12,22 @@ Scheduler principale (APScheduler). Tre job:
    MonitoredSearch e lasciare che il primo scrape la trovi "vuota" finché il
    volo non è ancora pubblicato, poi valorizzata appena esce.
 2. run_scraping_cycle (ogni SCRAPE_INTERVAL_MINUTES_*): per ogni ricerca attiva,
-   interroga entrambi gli scraper, salva gli snapshot, valuta gli alert.
+   interroga entrambi gli scraper, salva gli snapshot, valuta gli alert
+   di prezzo e, a fine ciclo, lo stato di salute dei provider
+   (notifiche guasto/ripristino/blocco/quota, provider_health.py).
 3. weekly_recalibration (settimanale): richiama calibration.recalibrate.
 """
 import asyncio
 import logging
 import random
-from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from telegram import Bot
 
 from config import (
-    AUTO_ROUTES, WEEKENDS_HORIZON_TO_TRACK,
-    ADMIN_ALERT_FAILURE_THRESHOLD, SCRAPE_FIRST_CYCLE_DELAY_MINUTES,
+    AUTO_ROUTES, SERPAPI_MONTHLY_LIMIT, WEEKENDS_HORIZON_TO_TRACK,
+    SCRAPE_FIRST_CYCLE_DELAY_MINUTES,
     SCRAPE_INTERVAL_MINUTES_AUTO,
     TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
 )
@@ -43,6 +44,8 @@ from calibration import recalibrate, _find_red_period
 from diagnostics import diagnostic_context, emit, emit_exception, new_id
 import check_events
 import health
+import provider_health
+import quota_manager
 
 logger = logging.getLogger("flight_bot.scheduler")
 
@@ -119,17 +122,11 @@ _consecutive_failures: dict[int, int] = {}
 # "non noto" invece di spacciare uno zero per salute verificata.
 health.register_failure_counts_provider(lambda: dict(_consecutive_failures))
 
-# Una ricerca e' in "errore persistente" dopo ADMIN_ALERT_FAILURE_THRESHOLD fallimenti
-# definitivi consecutivi. L'alert amministrativo e' UNO SOLO per ciclo, aggregato su tutte
-# le ricerche in errore persistente, e non si ripete finche' lo scraper non "recupera".
-# ADMIN_ALERT_FAILURE_THRESHOLD sta in config.py (unica fonte, la usa
-# anche /stato); qui resta importata col suo nome storico.
-ADMIN_ALERT_MAX_ROUTES = 5               # rotte elencate nel messaggio
-# Stato GLOBALE dell'alert (distinto dai contatori per ricerca): True = alert gia' inviato
-# per l'attuale serie di errori. Torna False solo quando NESSUNA ricerca e' piu' in errore
-# persistente: se una parte delle ricerche recupera e le altre continuano a fallire,
-# lo scraper non e' "recuperato" e non si invia un nuovo alert.
-_admin_alert_sent = False
+# I contatori per ricerca restano SOLO per la visibilita' in /stato
+# (ricerche croniche): dal 2026-12-31 (PR3 salute bot) non generano
+# piu' l'alert amministrativo generico, sostituito dalle notifiche
+# guasto/ripristino per provider (provider_health.py, valutate a
+# fine ciclo dagli eventi check_event).
 
 
 def _is_retryable(error: ScraperError) -> bool:
@@ -184,62 +181,81 @@ def _forget_stale_failures(current_ids: set[int]) -> None:
             del _consecutive_failures[search_id]
 
 
-def _admin_alert_text(chronic: list[MonitoredSearch]) -> str:
-    """Testo dell'alert aggregato: numero di ricerche e riepilogo per rotta. Nessun dettaglio tecnico."""
-    count = len(chronic)
-    subject = "1 ricerca ha fallito" if count == 1 else f"{count} ricerche hanno fallito"
-    routes = sorted(Counter((s.origin, s.destination) for s in chronic).items(),
-                    key=lambda item: (-item[1], item[0]))
-    shown = ", ".join(f"{origin} → {destination} ({n})"
-                      for (origin, destination), n in routes[:ADMIN_ALERT_MAX_ROUTES])
-    if len(routes) > ADMIN_ALERT_MAX_ROUTES:
-        shown += f" e altre {len(routes) - ADMIN_ALERT_MAX_ROUTES} rotte"
-    return (
-        "⚠️ Scraper voli\n\n"
-        f"{subject} almeno {ADMIN_ALERT_FAILURE_THRESHOLD} controlli consecutivi.\n"
-        f"Rotte: {shown}.\n\n"
-        "Il monitoraggio continua automaticamente."
-    )
+async def _send_provider_notification(bot: Bot, source: str,
+                                      text: str) -> bool:
+    """Invia una notifica salute provider (best effort).
 
-
-async def _send_admin_alert(bot: Bot, text: str, searches_count: int) -> bool:
-    """
-    Invia l'alert amministrativo aggregato (best effort). Ritorna True se inviato.
-    Un errore nell'invio non interrompe il ciclo: si registra nei log e si riprovera' al
-    ciclo successivo (l'alert non risulta ancora inviato). Nessun message_thread_id: nei
-    gruppi con topic il messaggio va nel topic generale.
+    Ritorna True se inviata. Un errore nell'invio non interrompe il
+    ciclo: la notifica resta in attesa su DB e si ritenta al ciclo
+    successivo, senza duplicare la transizione. Nessun
+    message_thread_id: nei gruppi con topic il messaggio va nel
+    topic generale, come il vecchio alert amministrativo.
     """
     try:
         await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=text)
     except Exception:
-        logger.exception("Invio dell'alert amministrativo fallito (%d ricerche in errore)",
-                         searches_count)
+        logger.exception(
+            "Invio notifica salute provider fallito (source=%s): "
+            "resta in attesa e riprovo al prossimo ciclo", source)
         return False
     return True
 
 
-async def _update_admin_alert(session, bot: Bot, searches_by_id: dict) -> None:
-    """A fine ciclo: un solo alert aggregato per serie di errori; rilancio solo a recupero completo."""
-    global _admin_alert_sent
-    chronic = [searches_by_id[search_id] for search_id, failures in _consecutive_failures.items()
-               if failures >= ADMIN_ALERT_FAILURE_THRESHOLD and search_id in searches_by_id]
-    if not chronic:
-        _admin_alert_sent = False          # nessuna ricerca in errore persistente: ripristinato
+def _evaluate_provider_health_sync(cycle_id: str):
+    """Valutazione salute provider su sessione propria (thread worker)."""
+    session = SessionLocal()
+    try:
+        quota_used = quota_manager.usage_from_session(session)["month"]
+        return provider_health.evaluate(
+            session, cycle_id=cycle_id, quota_used_month=quota_used,
+            quota_month_limit=SERPAPI_MONTHLY_LIMIT)
+    finally:
+        session.close()
+
+
+def _mark_provider_notification_sent_sync(source: str, text: str) -> bool:
+    session = SessionLocal()
+    try:
+        return provider_health.mark_notification_sent(
+            session, source, text)
+    finally:
+        session.close()
+
+
+async def _update_provider_health(bot: Bot, cycle_id: str) -> None:
+    """A fine ciclo: valuta lo stato provider e invia le notifiche.
+
+    Valutazione e marcatura su DB fuori dall'event loop con sessioni
+    proprie; l'invio Telegram avviene senza connessioni trattenute
+    (lo stato e la coda sono gia' committati). Un fallimento della
+    valutazione non rompe il ciclo: si logga e si riprova al ciclo
+    successivo, i puntatori non sono avanzati.
+    """
+    try:
+        notifications = await asyncio.to_thread(
+            _evaluate_provider_health_sync, cycle_id)
+    except Exception:
+        logger.exception(
+            "Valutazione salute provider fallita: ciclo completato, "
+            "riprovo al prossimo ciclo")
         return
-    if _admin_alert_sent:
-        return
-    # Prima si LEGGONO i dati delle ricerche (se gli oggetti sono scaduti dopo un rollback
-    # servono query), poi si rilascia la connessione e SOLO DOPO si fa l'invio lento.
-    text = _admin_alert_text(chronic)
-    _release_connection(session)
-    if await _send_admin_alert(bot, text, len(chronic)):
-        _admin_alert_sent = True
+    for source, text in notifications:
+        if not await _send_provider_notification(bot, source, text):
+            continue
+        try:
+            await asyncio.to_thread(
+                _mark_provider_notification_sent_sync, source, text)
+        except Exception:
+            logger.exception(
+                "Marcatura notifica salute provider inviata fallita "
+                "(source=%s): potrebbe ripetersi al prossimo ciclo",
+                source)
 
 
 def _release_connection(session) -> None:
     """
     Chiude la transazione aperta, cosi' la connessione torna al pool PRIMA di un'operazione
-    lenta (scraping bloccante, attesa dei retry, invio dell'alert amministrativo). Senza
+    lenta (scraping bloccante, attesa dei retry, notifiche provider). Senza
     modifiche pendenti e' un commit "a vuoto" (con expire_on_commit=False gli oggetti
     caricati restano utilizzabili); senza transazione in corso non acquisisce nulla.
     """
@@ -292,7 +308,9 @@ def _scrape_with_fallback(origin, destination, departure_date, return_date, **kw
     fallimento tecnico della ricerca: la fonte primaria ha risposto, la
     secondaria e' nota come bloccata. Si registra l'evento diagnostico e si
     ritorna None ("nessun volo"), cosi' il contatore dei fallimenti
-    consecutivi non cresce e l'alert amministrativo non scatta. Errori veri
+    consecutivi non cresce e nessun fallimento tecnico viene contato
+    per la ricerca (lo stato bloccato Google e' valutato a parte da
+    provider_health.py). Errori veri
     (timeout, HTTP, parse, transport, anche di Google, o errore tecnico
     Ryanair seguito da consenso Google) restano ScraperError e contano come
     fallimenti tecnici.
@@ -751,7 +769,11 @@ async def _run_scraping_cycle_body():
         for search, error in retryable:
             _log_definitive_failure(search, error)
 
-        await _update_admin_alert(session, bot, searches_by_id)
+        # Notifiche salute provider a fine ciclo (sostituiscono
+        # l'alert amministrativo generico): connessione rilasciata
+        # prima, valutazione/invio senza trattenerla.
+        _release_connection(session)
+        await _update_provider_health(bot, cycle_id)
     finally:
         session.close()
 

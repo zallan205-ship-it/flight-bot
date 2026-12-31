@@ -11,13 +11,16 @@ Tabelle:
 - alert_sent: log degli alert già inviati, per evitare duplicati sullo stesso ribasso.
 - check_event: esito di ogni tentativo di provider (registro salute bot,
   retention 90 giorni), vedi check_events.py.
+- provider_health: stato persistito ok/degradato/guasto/bloccato per
+  provider e notifiche guasto/ripristino in attesa, vedi
+  provider_health.py.
 """
 from datetime import datetime
 from enum import Enum as PyEnum
 
 from sqlalchemy import (
     Column, Integer, String, Float, DateTime, Boolean, ForeignKey, Enum,
-    Index, UniqueConstraint
+    Index, Text, UniqueConstraint
 )
 from sqlalchemy.orm import declarative_base, relationship
 
@@ -342,7 +345,8 @@ class AlertConfig(Base):
     """Soglie alert configurabili da Telegram (Fase 3).
 
     Una riga per chiave modificata da /soglie (drop_pct, rise_pct,
-    cross_source_pct, repeat_pct, target_price_eur); le chiavi senza riga usano i
+    cross_source_pct, repeat_pct, target_price_eur, health_cycles,
+    quota_warning_pct); le chiavi senza riga usano i
     default in alert_thresholds.py, il reset cancella tutte le righe.
     Tabella nuova creata da create_all: migrazione additive, nessuna
     tabella esistente alterata.
@@ -390,3 +394,56 @@ class CheckEvent(Base):
         Index("ix_check_event_search_checked_at", "search_id", "checked_at"),
         Index("ix_check_event_checked_at", "checked_at"),
     )
+
+
+# Stati provider persistiti (PR3 salute bot, decisione Alexander
+# 2026-12-31): degraded = serie negativa sotto soglia, down = guasto
+# notificato, blocked = blocco noto (consenso Google), distinto dal
+# guasto tecnico.
+PROVIDER_STATE_OK = "ok"
+PROVIDER_STATE_DEGRADED = "degraded"
+PROVIDER_STATE_DOWN = "down"
+PROVIDER_STATE_BLOCKED = "blocked"
+PROVIDER_STATES = (
+    PROVIDER_STATE_OK, PROVIDER_STATE_DEGRADED,
+    PROVIDER_STATE_DOWN, PROVIDER_STATE_BLOCKED,
+)
+
+
+class ProviderHealth(Base):
+    """Stato di salute persistito per provider (PR3 salute bot).
+
+    Una riga per fonte (ryanair/google_flights/serpapi), valutata a
+    fine ciclo dagli eventi check_event (vedi provider_health.py):
+    stato ok/degraded/down/blocked, da quando, serie negativa in
+    corso (cicli senza successi per Ryanair/Google, tentativi
+    definitivi falliti per SerpApi), ultimo errore strutturato,
+    puntatore agli eventi gia' valutati (niente doppi conteggi) e
+    notifica in attesa di invio Telegram (un invio fallito si
+    ritenta al ciclo dopo senza duplicare la transizione).
+    quota_warning_month/quota_exhausted_month ricordano per quale
+    mese solare gli avvisi quota SerpApi sono gia' partiti.
+
+    Tabella nuova creata da create_all: migrazione additive, nessuna
+    tabella esistente alterata. Rollback: drop della tabella E
+    rimozione delle righe 'health_cycles'/'quota_warning_pct' da
+    alert_config (il codice precedente rifiuta le chiavi sconosciute
+    e ogni valutazione alert fallirebbe). Non usare /soglie reset
+    per il rollback: cancellerebbe anche le altre soglie.
+    """
+    __tablename__ = "provider_health"
+
+    source = Column(String(32), primary_key=True)
+    state = Column(String(16), nullable=False, default=PROVIDER_STATE_OK)
+    since = Column(DateTime, nullable=True)  # UTC naive, come check_event
+    consecutive_failures = Column(Integer, nullable=False, default=0)
+    streak_started_at = Column(DateTime, nullable=True)  # UTC naive
+    last_kind = Column(String(64), nullable=True)
+    last_status_code = Column(Integer, nullable=True)
+    last_evaluated_event_id = Column(Integer, nullable=False, default=0)
+    last_alert_at = Column(DateTime, nullable=True)  # UTC naive
+    pending_notification = Column(Text, nullable=True)
+    quota_warning_month = Column(String(7), nullable=True)
+    quota_exhausted_month = Column(String(7), nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow,
+                        onupdate=datetime.utcnow)
