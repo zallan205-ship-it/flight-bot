@@ -59,6 +59,17 @@ FORBIDDEN_IN_USER_TEXT = (
 )
 
 
+
+def _session_factory(session):
+    """SessionLocal realistica: 1a chiamata = sessione del ciclo,
+    successive = sessioni distinte (scrittura registro esiti fuori
+    dall'event loop con sessione worker propria, review PR #25)."""
+    calls = [0]
+    def factory():
+        calls[0] += 1
+        return session if calls[0] == 1 else MagicMock()
+    return factory
+
 def _application_log_text(caplog, logger_name):
     formatter = logging.Formatter()
     return "\n".join(
@@ -311,7 +322,7 @@ def _run_cycle(searches, scrape_results):
             raise outcome
         return outcome
 
-    with patch.object(scheduler, "SessionLocal", return_value=session), \
+    with patch.object(scheduler, "SessionLocal", side_effect=_session_factory(session)), \
          patch.object(scheduler, "Bot"), \
          patch.object(scheduler, "_sleep", new=AsyncMock()), \
          patch.object(scheduler, "scrape_google", side_effect=scrape_outcome) as scrape, \
@@ -486,7 +497,7 @@ class TestSchedulerOtherErrorsAreNotHidden:
         error = ValueError("errore negli alert")
         alert = AsyncMock(side_effect=[error, None])        # fallisce solo per la 1ª ricerca
 
-        with patch.object(scheduler, "SessionLocal", return_value=session), \
+        with patch.object(scheduler, "SessionLocal", side_effect=_session_factory(session)), \
              patch.object(scheduler, "Bot"), \
              patch.object(scheduler, "scrape_google", side_effect=[_price(50.0), _price(60.0)]), \
              patch.object(scheduler, "maybe_send_alert", alert), \
@@ -584,7 +595,7 @@ class TestRealScraperChainOnlyNetworkMocked:
         alert = AsyncMock()
         diagnostic_logger = logging.getLogger("flight_bot.diagnostic")
         diagnostic_logger.addHandler(caplog.handler)
-        with patch.object(scheduler, "SessionLocal", return_value=session), \
+        with patch.object(scheduler, "SessionLocal", side_effect=_session_factory(session)), \
              patch.object(scheduler, "Bot"), \
              patch.object(scheduler, "_sleep", new=AsyncMock()) as sleep, \
              patch.object(scheduler, "maybe_send_alert", alert), \

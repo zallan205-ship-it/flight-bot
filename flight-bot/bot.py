@@ -426,7 +426,9 @@ def search_options(origin, destination, departure_date, return_date=None,
     try:
         result = check_events.recorded_attempt(
             "ryanair", _ryanair_price, origin, destination,
-            departure_date, return_date, direct_only=True)
+            departure_date, return_date, direct_only=True,
+            classify=lambda r: r if r is not None and _departure_in_window(
+                r.departure_time, fascia) else None)
     except ScraperError:
         logger.warning(
             "/cerca: fonte Ryanair non disponibile per %s->%s, provo SerpApi",
@@ -447,7 +449,10 @@ def search_options(origin, destination, departure_date, return_date=None,
     options = check_events.recorded_attempt(
         "serpapi", _serpapi_options,
         origin, destination, departure_date, return_date,
-        max_results=max_results if fascia is None else max_results * 4)
+        max_results=max_results if fascia is None else max_results * 4,
+        classify=lambda opts: [o for o in opts
+                               if _departure_in_window(
+                                   o.departure_time, fascia)])
     return [o for o in options
             if _departure_in_window(o.departure_time, fascia)][:max_results]
 

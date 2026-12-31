@@ -184,19 +184,23 @@ def record_error(source: str, error: BaseException) -> None:
                        status_code=getattr(error, "status_code", None))
 
 
-def recorded_attempt(source: str, func, *args, **kwargs):
+def recorded_attempt(source: str, func, *args, classify=None, **kwargs):
     """Chiama un provider registrando l'esito nel collector corrente.
 
     Una riga check_event per tentativo; l'eccezione originale si
     propaga invariata (policy retry/fallback dei chiamanti immutate).
-    Fuori da un collector la registrazione e' un no-op.
+    Fuori da un collector la registrazione e' un no-op. `classify`
+    (opzionale) trasforma il risultato ai soli fini della
+    classificazione price/no_fare: /cerca lo usa per applicare la
+    fascia oraria richiesta prima di decidere l'esito (review PR #25),
+    cosi' un volo fuori fascia conta no_fare, non price.
     """
     try:
         result = func(*args, **kwargs)
     except Exception as error:
         record_error(source, error)
         raise
-    record_result(source, result)
+    record_result(source, classify(result) if classify else result)
     return result
 
 

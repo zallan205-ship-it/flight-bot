@@ -543,6 +543,35 @@ def _log_definitive_failure(search: MonitoredSearch, error: ScraperError) -> Non
     _record_failure(search.id)
 
 
+
+async def _persist_check_events(events) -> None:
+    """Scrive gli esiti raccolti nel registro, best-effort fuori dal loop.
+
+    Sessione propria creata nel thread worker (mai la sessione
+    condivisa dello scheduler, che resta all'event loop): una
+    scrittura lenta del registro non deve bloccare Telegram e le
+    altre coroutine (review PR #25). Un fallimento del registro
+    (loggato da check_events.persist_events) non cambia scraping,
+    snapshot o alert.
+    """
+    if not events:
+        return
+    collected = list(events)
+
+    def _write():
+        session = SessionLocal()
+        try:
+            check_events.persist_events(session, collected)
+        finally:
+            session.close()
+
+    try:
+        await asyncio.to_thread(_write)
+    except Exception:
+        logger.exception(
+            "Scrittura registro esiti controlli fallita: scraping e "
+            "alert proseguono senza registro per questo tentativo")
+
 async def _run_pass(session, bot: Bot, searches: list[MonitoredSearch], *, cycle_id=None,
                     correlation_ids=None, attempt=1):
     """
@@ -564,8 +593,8 @@ async def _run_pass(session, bot: Bot, searches: list[MonitoredSearch], *, cycle
         )
         # Collector registro esiti: il contextvar viaggia nel thread
         # scraper con la copia di contesto del runner; gli eventi
-        # raccolti si scrivono best-effort a fine tentativo, prima di
-        # salvare snapshot/alert (sessione senza pendenti estranei).
+        # raccolti si scrivono best-effort a fine tentativo, fuori
+        # dall'event loop con sessione worker propria.
         events_collector = check_events.collector(
             operation=check_events.OPERATION_SCHEDULED,
             search_id=search.id, cycle_id=cycle_id)
@@ -621,12 +650,12 @@ async def _run_pass(session, bot: Bot, searches: list[MonitoredSearch], *, cycle
                 # Registro esiti per ultimo: anche se la scrittura
                 # fallisce (rollback, oggetti scaduti) non deve
                 # impedire log, contatori e ricerche seguenti.
-                check_events.persist_events(session, collected_events)
+                await _persist_check_events(collected_events)
                 continue
             except Exception as error:
                 emit_exception("unexpected_scheduler_exception", error, stage="scrape")
                 logger.exception("Scraping fallito per search_id=%s", search.id)
-                check_events.persist_events(session, collected_events)
+                await _persist_check_events(collected_events)
                 continue
 
         _record_success(search.id)   # risposta valida (anche "nessun volo"): azzera la serie
@@ -634,7 +663,7 @@ async def _run_pass(session, bot: Bot, searches: list[MonitoredSearch], *, cycle
         # tutti gli oggetti e rileggerli su una sessione inattiva solleverebbe PendingRollbackError
         # proprio nel gestore che deve isolare l'errore.
         label = (search.id, search.flight_key, search.origin, search.destination)
-        check_events.persist_events(session, collected_events)
+        await _persist_check_events(collected_events)
         with diagnostic_context(
             operation="scheduled_search", cycle_id=cycle_id,
             correlation_id=(correlation_ids or {}).get(search.id),

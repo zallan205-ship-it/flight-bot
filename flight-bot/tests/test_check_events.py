@@ -209,6 +209,27 @@ class TestCercaCollector:
             ("serpapi", "no_fare", None, None),
         ]
 
+    def test_out_of_window_flights_are_no_fare_not_price(
+            self, monkeypatch):
+        # Review PR #25: la classificazione avviene DOPO la fascia.
+        # Voli esistenti ma fuori fascia = no_fare per entrambi i
+        # provider, nessuna opzione restituita.
+        monkeypatch.setattr(bot_module, "_ryanair_price",
+                            Mock(return_value=price()))
+        option = FlightOption(price_eur=60.0, departure_time="11:00",
+                              return_time="12:00", airlines=["X"])
+        monkeypatch.setattr(bot_module, "_serpapi_options",
+                            Mock(return_value=[option]))
+        with check_events.collector(
+                operation=check_events.OPERATION_MANUAL_CERCA) as events:
+            options = bot_module.search_options(
+                "PSA", "CAG", DEP, RET, fascia=(18 * 60, 23 * 60 + 59))
+        assert options == []
+        assert outcomes(events) == [
+            ("ryanair", "no_fare", None, None),
+            ("serpapi", "no_fare", None, None),
+        ]
+
     def test_serpapi_quota_error_recorded(self, monkeypatch):
         monkeypatch.setattr(bot_module, "_ryanair_price",
                             Mock(return_value=None))
@@ -261,7 +282,11 @@ class TestPersistEvents:
 
 class TestSchedulerIntegration:
     def test_run_pass_persists_events_and_snapshot(
-            self, session, monkeypatch):
+            self, session_factory, monkeypatch):
+        # La scrittura del registro avviene fuori dal loop con
+        # sessione worker propria (review PR #25).
+        monkeypatch.setattr(scheduler, "SessionLocal", session_factory)
+        session = session_factory()
         search = make_search(session)
         monkeypatch.setattr(scheduler, "scrape_ryanair",
                             Mock(return_value=None))
@@ -281,7 +306,9 @@ class TestSchedulerIntegration:
         assert scheduler._consecutive_failures == {}
 
     def test_run_pass_serpapi_quota_no_request_sent(
-            self, session, monkeypatch):
+            self, session_factory, monkeypatch):
+        monkeypatch.setattr(scheduler, "SessionLocal", session_factory)
+        session = session_factory()
         search = make_search(session, destination="FCO",
                              monitor_type=MonitorType.MANUAL)
         monkeypatch.setattr(scheduler, "_claim_serpapi_daily_attempt",
@@ -303,7 +330,9 @@ class TestSchedulerIntegration:
              "d" * 32)]
 
     def test_write_failure_does_not_block_snapshot(
-            self, session, monkeypatch):
+            self, session_factory, monkeypatch):
+        monkeypatch.setattr(scheduler, "SessionLocal", session_factory)
+        session = session_factory()
         search = make_search(session)
         session.execute(text("DROP TABLE check_event"))
         session.commit()
@@ -501,4 +530,4 @@ class TestHealthCheckEvents:
         assert "ultimo fallimento: bloccato" in text
         assert "consent_required" in text
         assert "SerpApi: nessun controllo registrato" in text
-        assert "registro esiti controlli parte dal" in text
+        assert "eventi sono conservati dal" in text

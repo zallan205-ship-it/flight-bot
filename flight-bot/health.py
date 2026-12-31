@@ -210,7 +210,8 @@ class HealthReport:
     next_cycle_at: datetime | None = None
     failure_counts: dict[int, int] | None = None
     chronic_threshold: int = DEFAULT_CHRONIC_THRESHOLD
-    # Primo evento del registro esiti (None = registro ancora vuoto).
+    # Evento piu' vecchio conservato nel registro esiti (retention
+    # 90 giorni: NON e' la data di avvio del registro; None = vuoto).
     check_register_since: datetime | None = None
 
 
@@ -531,8 +532,9 @@ def format_health(report: HealthReport, *, now_utc: datetime) -> str:
             "precedenti non sono ricostruibili dagli snapshot prezzo.")
     else:
         lines.append(
-            "Nota: il registro esiti controlli parte dal "
-            f"{_format_moment(report.check_register_since)}: i "
-            "controlli precedenti non sono ricostruibili dagli "
-            "snapshot prezzo.")
+            "Nota: nel registro esiti controlli gli eventi sono "
+            "conservati dal "
+            f"{_format_moment(report.check_register_since)} "
+            "(retention 90 giorni): i controlli precedenti non "
+            "sono ricostruibili dagli snapshot prezzo.")
     return "\n".join(lines)
