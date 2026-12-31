@@ -184,7 +184,7 @@ class TestFormatHealth:
         text = self._seeded_text(session, failures={1: 4, 2: 1, 3: 0})
         assert "Ricerche in errore consecutivo: 2" in text
         assert "massimo 4 cicli consecutivi" in text
-        assert "1 oltre la soglia di alert 3" in text
+        assert "1 con almeno 3 fallimenti consecutivi" in text
         assert "azzerati a ogni riavvio" in text
 
     def test_no_failures_is_explicit_zero(self, session):

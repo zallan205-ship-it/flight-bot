@@ -14,6 +14,8 @@ check_event (check_events.py): /stato mostra ora, per fonte,
   definitivi, Google bloccato dal consenso dal 18/12);
 - l'ultimo prezzo rilevato (price_snapshot) e i prezzi 24h, come in
   PR1: prezzo e controllo restano due dati distinti;
+- stato provider persistito ok/degradato/guasto/bloccato (PR3,
+  provider_health.py), con notifica in attesa se l'invio e' fallito;
 - conteggi ricerche attive (automatiche / promosse / manuali) da DB;
 - ricerche in errore consecutivo dai contatori in memoria dello
   scheduler (azzerati a ogni riavvio, dichiarato nel messaggio);
@@ -42,6 +44,7 @@ from sqlalchemy.orm import Session
 import check_events
 from models import (
     AlertSent, CheckEvent, MonitoredSearch, MonitorType, PriceSnapshot,
+    ProviderHealth,
 )
 
 ROME = ZoneInfo("Europe/Rome")
@@ -56,10 +59,11 @@ SOURCE_LABELS = {
     "serpapi": "SerpApi",
 }
 
-# Soglia dell'alert amministrativo esistente: solo per etichettare in
-# /stato quante ricerche l'hanno raggiunta. Il chiamante passa il valore
-# da config.py (unica fonte); il default qui serve ai test puri e non
-# deve divergere da config.ADMIN_ALERT_FAILURE_THRESHOLD.
+# Soglia cronica per-ricerca: solo per etichettare in /stato quante
+# ricerche l'hanno raggiunta (nessun messaggio: le notifiche sono
+# per provider, PR3). Il chiamante passa il valore da config.py
+# (unica fonte); il default qui serve ai test puri e non deve
+# divergere da config.CHRONIC_FAILURE_THRESHOLD.
 DEFAULT_CHRONIC_THRESHOLD = 3
 
 
@@ -189,6 +193,11 @@ class SourceHealth:
     # (kind, outcome, conteggio) fallimenti 24h, piu' frequenti prima.
     failures_last_24h_by_kind: list[tuple[str, str, int]] = field(
         default_factory=list)
+    # Stato provider persistito (PR3): None = non ancora valutato.
+    provider_state: str | None = None
+    provider_since: datetime | None = None  # UTC naive
+    provider_consecutive_failures: int = 0
+    provider_pending_notification: bool = False
 
 
 @dataclass
@@ -288,8 +297,11 @@ def collect_health(session: Session, *, now_utc: datetime,
         ).order_by(CheckEvent.checked_at.desc(),
                    CheckEvent.id.desc()).first()
 
+    provider_rows = {row.source: row for row in
+                     session.query(ProviderHealth).all()}
     ordered = list(KNOWN_SOURCES) + sorted(
-        (set(last_by_source) | set(last_check_by_source))
+        (set(last_by_source) | set(last_check_by_source)
+         | set(provider_rows))
         - set(KNOWN_SOURCES))
     sources = []
     for source in ordered:
@@ -310,6 +322,17 @@ def collect_health(session: Session, *, now_utc: datetime,
                 failure.status_code if failure else None),
             checks_last_24h=checks_24h.get(source, {}),
             failures_last_24h_by_kind=failures_by_kind.get(source, []),
+            provider_state=(provider_rows[source].state
+                            if source in provider_rows else None),
+            provider_since=(provider_rows[source].since
+                            if source in provider_rows else None),
+            provider_consecutive_failures=(
+                provider_rows[source].consecutive_failures
+                if source in provider_rows else 0),
+            provider_pending_notification=bool(
+                provider_rows[source].pending_notification
+                not in (None, "", "[]")
+                if source in provider_rows else False),
         ))
 
     last_alert_at = session.query(func.max(AlertSent.sent_at)).scalar()
@@ -373,6 +396,36 @@ def _age_text(value: datetime, now_utc: datetime) -> str:
 
 def _plural(count: int, singular: str, plural: str) -> str:
     return f"{count} {singular if count == 1 else plural}"
+
+
+PROVIDER_STATE_LABELS = {
+    "ok": "ok",
+    "degraded": "degradato",
+    "down": "guasto",
+    "blocked": "bloccato (consenso)",
+}
+
+
+def _provider_state_text(source: SourceHealth, now_utc: datetime) -> str:
+    """Riga stato provider persistito (PR3) per /stato."""
+    if source.provider_state is None:
+        return ("stato provider: non ancora valutato "
+                "(prima valutazione a fine ciclo)")
+    label = PROVIDER_STATE_LABELS.get(
+        source.provider_state, source.provider_state)
+    text = f"stato provider: {label}"
+    if source.provider_since is not None:
+        text += (f" dal {_format_moment(source.provider_since)} "
+                 f"({_age_text(source.provider_since, now_utc)})")
+    if source.provider_consecutive_failures:
+        unit = ("tentativi definitivi falliti"
+                if source.source == "serpapi"
+                else "cicli senza successi")
+        text += (f", {source.provider_consecutive_failures} {unit} "
+                 "consecutivi")
+    if source.provider_pending_notification:
+        text += ", notifica in attesa di invio"
+    return text
 
 
 def format_health(report: HealthReport, *, now_utc: datetime) -> str:
@@ -475,6 +528,7 @@ def format_health(report: HealthReport, *, now_utc: datetime) -> str:
                 lines.append(
                     "  fallimenti ultime 24h per tipo: "
                     + ", ".join(parts))
+        lines.append("  " + _provider_state_text(source, now_utc))
         if source.last_price_at is None:
             lines.append("  ultimo prezzo: nessun prezzo mai rilevato")
         else:
@@ -503,8 +557,8 @@ def format_health(report: HealthReport, *, now_utc: datetime) -> str:
             lines.append(
                 f"Ricerche in errore consecutivo: {len(failing)} "
                 f"(massimo {max(failing.values())} cicli consecutivi, "
-                f"{chronic} oltre la soglia di alert "
-                f"{report.chronic_threshold}; contatori in memoria, "
+                f"{chronic} con almeno {report.chronic_threshold} "
+                f"fallimenti consecutivi; contatori in memoria, "
                 f"azzerati a ogni riavvio)")
 
     month_left = max(report.quota_month_limit - report.quota_month_used, 0)

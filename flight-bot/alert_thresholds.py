@@ -5,9 +5,15 @@ Soglie alert configurabili da Telegram (Fase 3, specifica Alexander
 Default approvati da Alexander: calo 5%, rincaro 5%, calo forte
 cross-source 20%, prezzo obiettivo 50 euro. Deduplicazione alert
 (2026-12-30): ripetizione 2% (isteresi sul livello gia' notificato,
-0 = gate disattivato). Le modifiche da /soglie sono persistenti su DB (tabella `alert_config`, una riga per chiave
-modificata; le chiavi senza riga usano i default qui sotto). Il reset
-cancella tutte le righe.
+0 = gate disattivato). Salute provider (2026-12-31, PR3): alert
+guasto dopo 2 cicli consecutivi senza successi (1-10) e avviso
+quota SerpApi all'80% del tetto mensile interno (50-100%).
+Le modifiche da /soglie sono persistenti su DB (tabella
+`alert_config`, una riga per chiave modificata; le chiavi senza
+riga usano i default qui sotto). Il reset cancella tutte le righe.
+Rollback PR3: rimuovere le righe health_cycles/quota_warning_pct
+da alert_config prima di tornare al codice precedente, che rifiuta
+le chiavi sconosciute.
 
 Questo modulo non importa config.py (niente variabili d'ambiente):
 default e validazione sono puri e testabili senza rete.
@@ -23,6 +29,8 @@ KEY_RISE_PCT = "rise_pct"
 KEY_CROSS_SOURCE_PCT = "cross_source_pct"
 KEY_REPEAT_PCT = "repeat_pct"
 KEY_TARGET_PRICE_EUR = "target_price_eur"
+KEY_HEALTH_CYCLES = "health_cycles"
+KEY_QUOTA_WARNING_PCT = "quota_warning_pct"
 
 # Alias accettati da /soglie -> chiave canonica.
 KEY_ALIASES = {
@@ -39,6 +47,12 @@ KEY_ALIASES = {
     "obiettivo": KEY_TARGET_PRICE_EUR,
     "target": KEY_TARGET_PRICE_EUR,
     "prezzo": KEY_TARGET_PRICE_EUR,
+    "salute": KEY_HEALTH_CYCLES,
+    "cicli": KEY_HEALTH_CYCLES,
+    "guasto": KEY_HEALTH_CYCLES,
+    "quota": KEY_QUOTA_WARNING_PCT,
+    "quota-serpapi": KEY_QUOTA_WARNING_PCT,
+    "avviso-quota": KEY_QUOTA_WARNING_PCT,
 }
 
 LABELS = {
@@ -47,17 +61,23 @@ LABELS = {
     KEY_CROSS_SOURCE_PCT: "Calo forte cross-source",
     KEY_REPEAT_PCT: "Ripetizione (isteresi deduplicazione, 0 = spenta)",
     KEY_TARGET_PRICE_EUR: "Prezzo obiettivo",
+    KEY_HEALTH_CYCLES: "Cicli senza successi prima dell'alert guasto provider",
+    KEY_QUOTA_WARNING_PCT: "Avviso quota SerpApi mensile",
 }
 
 # Intervalli validi. Le soglie percentuali includono 0 (qualsiasi
 # variazione nella direzione giusta genera l'alert) e arrivano al 100%;
 # il prezzo obiettivo deve invece essere strettamente positivo.
+# Salute provider: cicli interi 1-10, avviso quota 50-100% (sotto il
+# 50% avviserebbe troppo presto, sopra il 100% non avviserebbe mai).
 _RANGES = {
     KEY_DROP_PCT: (0.0, 100.0, "%"),
     KEY_RISE_PCT: (0.0, 100.0, "%"),
     KEY_CROSS_SOURCE_PCT: (0.0, 100.0, "%"),
     KEY_REPEAT_PCT: (0.0, 100.0, "%"),
     KEY_TARGET_PRICE_EUR: (0.0, 100000.0, "€"),
+    KEY_HEALTH_CYCLES: (1.0, 10.0, " cicli"),
+    KEY_QUOTA_WARNING_PCT: (50.0, 100.0, "%"),
 }
 
 
@@ -70,6 +90,8 @@ class Thresholds:
     cross_source_pct: float = 20.0
     repeat_pct: float = 2.0
     target_price_eur: float = 50.0
+    health_cycles: int = 2
+    quota_warning_pct: float = 80.0
 
     def value_for(self, key: str) -> float:
         return getattr(self, key)
@@ -96,6 +118,10 @@ def validate_value(key: str, value: float) -> None:
         raise ValueError(
             f"{LABELS[key]}: deve essere {bound} {low:g}{unit} "
             f"e al massimo {high:g}{unit}.")
+    if key == KEY_HEALTH_CYCLES and float(value) != int(value):
+        raise ValueError(
+            f"{LABELS[key]}: deve essere un numero intero di cicli "
+            f"(da {low:g} a {high:g}).")
 
 
 def validate_thresholds(thresholds: Thresholds) -> None:
@@ -136,7 +162,9 @@ def load_thresholds(session) -> Thresholds:
             raise ValueError(
                 f"Configurazione soglie non valida su DB: chiave '{row.key}'.")
         validate_value(row.key, row.value)
-        thresholds = thresholds.with_value(row.key, float(row.value))
+        value = (int(row.value) if row.key == KEY_HEALTH_CYCLES
+                 else float(row.value))
+        thresholds = thresholds.with_value(row.key, value)
     return thresholds
 
 
@@ -144,13 +172,14 @@ def save_threshold(session, thresholds: Thresholds, key: str,
                    value: float) -> Thresholds:
     """Salva una soglia (senza commit: lo fa il chiamante)."""
     validate_value(key, value)
+    stored = int(value) if key == KEY_HEALTH_CYCLES else value
     row = session.query(AlertConfig).filter_by(key=key).first()
     if row is None:
-        session.add(AlertConfig(key=key, value=value))
+        session.add(AlertConfig(key=key, value=stored))
     else:
-        row.value = value
+        row.value = stored
     session.flush()
-    return thresholds.with_value(key, value)
+    return thresholds.with_value(key, stored)
 
 
 def reset_thresholds(session) -> Thresholds:
@@ -168,7 +197,8 @@ def _format_value(key: str, value: float) -> str:
 def format_thresholds(thresholds: Thresholds) -> str:
     lines = ["🎯 Soglie alert attuali:"]
     for key in (KEY_DROP_PCT, KEY_RISE_PCT, KEY_CROSS_SOURCE_PCT,
-                KEY_REPEAT_PCT, KEY_TARGET_PRICE_EUR):
+                KEY_REPEAT_PCT, KEY_TARGET_PRICE_EUR,
+                KEY_HEALTH_CYCLES, KEY_QUOTA_WARNING_PCT):
         suffix = ""
         if thresholds.value_for(key) != DEFAULT_THRESHOLDS.value_for(key):
             suffix = (f" (default "

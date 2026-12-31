@@ -1,6 +1,9 @@
 """
-Test della retry policy dello scheduler, del tracking dei fallimenti e dell'alert
-amministrativo AGGREGATO.
+Test della retry policy dello scheduler e del tracking dei fallimenti.
+Le notifiche guasto/ripristino per provider (PR3, sostitutive
+dell'alert amministrativo generico) sono testate in
+test_provider_health.py; qui la valutazione provider e' mockata nei
+cicli con DB mockato e reale nel test ORM multi-ciclo.
 
 Architettura sotto test (scheduler.py; lo scraper non ritenta mai):
 
@@ -11,10 +14,8 @@ Architettura sotto test (scheduler.py; lo scraper non ritenta mai):
             -> le ricerche ancora in errore hanno un fallimento DEFINITIVO (+1)
 
     contatore per ricerca : fallimenti definitivi consecutivi (retry non contati);
-                            si azzera con qualsiasi risposta valida, anche "nessun volo"
-    alert amministrativo  : UNO per ciclo, aggregato, quando almeno una ricerca ha
-                            raggiunto 3 fallimenti consecutivi; una sola volta finche'
-                            nessuna ricerca e' piu' in errore persistente
+                            si azzera con qualsiasi risposta valida, anche "nessun volo";
+                            solo visibilita' in /stato, nessun messaggio generico
 
 Tutto offline: scraper/rete, Bot, alert di prezzo e attese sono mockati (il DB e' mockato
 tranne nei test "ORM vero", che usano SQLite su file temporaneo). Nessuna attesa reale:
@@ -278,7 +279,10 @@ class TestBackoff:
         assert scheduler.SCRAPE_RETRY_BASE_DELAYS_SECONDS == (60, 180)
         assert scheduler.SCRAPE_RETRY_MAX_DELAY_SECONDS == 180
         assert scheduler.SCRAPE_RETRY_JITTER == pytest.approx(0.20)
-        assert scheduler.ADMIN_ALERT_FAILURE_THRESHOLD == 3
+        # Niente piu' alert amministrativo generico (PR3): le
+        # notifiche sono per provider, vedi provider_health.py.
+        assert not hasattr(scheduler, "_update_admin_alert")
+        assert not hasattr(scheduler, "_admin_alert_sent")
 
     @pytest.mark.parametrize("factor,first,second", [
         (1.0, 60.0, 180.0),
@@ -366,7 +370,8 @@ def _bot():
 
 
 def _run_cycle(searches, outcomes, *, bot=None, jitter=1.0, session=None, events=None,
-               price_alert=None, commit_hook=None):
+               price_alert=None, commit_hook=None,
+               provider_notifications=None):
     """
     Esegue UN ciclo con DB (mock), Bot, scraper, alert di prezzo e attese mockati.
     Ritorna un oggetto con: session, price_alert, bot, events, attempts, delays, scrapes.
@@ -387,16 +392,22 @@ def _run_cycle(searches, outcomes, *, bot=None, jitter=1.0, session=None, events
     async def fake_sleep(seconds):
         events.append(("sleep", seconds))
 
+    provider_mark = MagicMock(return_value=True)
     with patch.object(scheduler, "SessionLocal", side_effect=_session_factory(session)), \
          patch.object(scheduler, "Bot", return_value=bot), \
          patch.object(scheduler, "_sleep", new=fake_sleep), \
          patch.object(scheduler.random, "uniform", return_value=jitter), \
          patch.object(scheduler, "scrape_ryanair", return_value=None), \
          patch.object(scheduler, "scrape_google", side_effect=scrape), \
+         patch.object(scheduler.provider_health, "evaluate",
+                      return_value=list(provider_notifications or [])), \
+         patch.object(scheduler.provider_health,
+                      "mark_notification_sent", provider_mark), \
          patch.object(scheduler, "maybe_send_alert", price_alert):
         asyncio.run(scheduler.run_scraping_cycle())
     return SimpleNamespace(
         session=session, price_alert=price_alert, bot=bot, events=events, attempts=attempts,
+        provider_mark=provider_mark,
         delays=[e[1] for e in events if e[0] == "sleep"],
         scrapes=[e[1] for e in events if e[0] == "scrape"],
     )
@@ -701,7 +712,7 @@ class TestFailureTracking:
         assert scheduler._consecutive_failures == {2: 2}
 
 
-# ---------------------------------------------------------- 5. alert AGGREGATO ----
+# ------------------------------------- 5. niente alert generico (PR3) ----
 
 def _failing_cycle(searches, bot, error_factory=lambda: _http(403), attempts=1):
     """Un ciclo in cui TUTTE le ricerche falliscono (`attempts`: 1 se non ritentabile, 3 se temporaneo)."""
@@ -709,215 +720,98 @@ def _failing_cycle(searches, bot, error_factory=lambda: _http(403), attempts=1):
                       bot=bot)
 
 
-class TestAggregatedAdminAlert:
+class TestNoGenericAdminAlert:
+    """PR3: i contatori per-ricerca restano per /stato, ma nessun
+    messaggio generico parte piu' dai fallimenti per-ricerca; le
+    notifiche sono per provider (test_provider_health.py)."""
 
-    def test_no_alert_below_the_threshold(self):
-        bot = _bot()
-        searches = [_search(1)]
-
-        _failing_cycle(searches, bot)
-        _failing_cycle(searches, bot)
-
-        bot.send_message.assert_not_awaited()
-        assert scheduler._consecutive_failures == {1: 2}
-
-    def test_alert_when_a_search_reaches_three_consecutive_failures(self):
-        bot = _bot()
-        searches = [_search(1)]
-
-        for _ in range(3):
-            _failing_cycle(searches, bot)
-
-        bot.send_message.assert_awaited_once()
-        kwargs = bot.send_message.await_args.kwargs
-        assert kwargs["chat_id"] == scheduler.TELEGRAM_CHAT_ID == 1
-        assert "message_thread_id" not in kwargs                  # topic generale
-
-    def test_no_burst_of_alerts_for_a_global_outage(self):
-        """104 ricerche in errore per molti cicli: UN solo messaggio in totale."""
-        bot = _bot()
-        searches = [_search(i) for i in range(1, 105)]
-
-        for _ in range(6):
-            _failing_cycle(searches, bot, error_factory=_timeout, attempts=3)
-
-        assert bot.send_message.await_count == 1
-        assert "104 ricerche hanno fallito" in bot.send_message.await_args.kwargs["text"]
-
-    def test_alert_is_aggregated_and_counts_only_persistent_failures(self):
-        bot = _bot()
-        failing = [_search(i) for i in range(1, 8)]               # 7 ricerche sempre in errore
-        healthy = [_search(i) for i in range(8, 20)]              # 12 ricerche che riescono
-        outcomes = {**{s.id: [_http(403)] for s in failing}, **{s.id: [_price(1)] for s in healthy}}
-        for _ in range(3):
-            outcomes = {**{s.id: [_http(403)] for s in failing},
-                        **{s.id: [_price(1)] for s in healthy}}
-            _run_cycle(failing + healthy, outcomes, bot=bot)
-
-        assert bot.send_message.await_count == 1
-        assert "7 ricerche hanno fallito almeno 3 controlli consecutivi" in (
-            bot.send_message.await_args.kwargs["text"])
-
-    def test_no_duplicate_alert_in_the_following_cycles(self):
+    def test_chronic_searches_send_no_generic_message(self):
         bot = _bot()
         searches = [_search(1), _search(2)]
-        for _ in range(3):
+        for _ in range(4):
             _failing_cycle(searches, bot)
-        assert bot.send_message.await_count == 1
-
-        for _ in range(5):
-            _failing_cycle(searches, bot)
-
-        assert bot.send_message.await_count == 1
-        assert scheduler._admin_alert_sent is True
-
-    def test_retries_alone_never_trigger_an_alert(self):
-        bot = _bot()
-
-        _run_cycle([_search(1)], {1: [_timeout()] * 3}, bot=bot)  # 3 tentativi, 1 solo fallimento
-
         bot.send_message.assert_not_awaited()
+        assert scheduler._consecutive_failures == {1: 4, 2: 4}
 
-    def test_partial_recovery_does_not_reset_the_alert_state(self):
-        """Meta' delle ricerche recupera, l'altra meta' continua a fallire: nessun reset, nessun nuovo alert."""
+    def test_global_outage_sends_no_burst_of_generic_alerts(self):
         bot = _bot()
-        searches = [_search(i) for i in range(1, 11)]
+        searches = [_search(i) for i in range(1, 21)]
+        for _ in range(3):
+            _failing_cycle(searches, bot, error_factory=_timeout,
+                           attempts=3)
+        bot.send_message.assert_not_awaited()
+        assert len(scheduler._consecutive_failures) == 20
+
+    def test_partial_and_full_recovery_reset_counters(self):
+        bot = _bot()
+        searches = [_search(i) for i in range(1, 5)]
         for _ in range(3):
             _failing_cycle(searches, bot)
-        assert bot.send_message.await_count == 1
-
-        def partial():
-            return {s.id: [_price(1)] if s.id <= 5 else [_http(403)] for s in searches}
-
-        _run_cycle(searches, partial(), bot=bot)
-
-        assert scheduler._admin_alert_sent is True                 # lo scraper NON e' "recuperato"
-        assert sorted(scheduler._consecutive_failures) == [6, 7, 8, 9, 10]
-        assert bot.send_message.await_count == 1
-        for _ in range(3):
-            _run_cycle(searches, partial(), bot=bot)
-        assert bot.send_message.await_count == 1                   # ancora nessun nuovo alert
-
-    def test_full_recovery_resets_and_a_new_streak_alerts_again(self):
-        bot = _bot()
-        searches = [_search(1), _search(2)]
-        for _ in range(3):
-            _failing_cycle(searches, bot)
-        assert bot.send_message.await_count == 1 and scheduler._admin_alert_sent is True
-
-        _run_cycle(searches, {1: [_price(1)], 2: [None]}, bot=bot)    # tutte rispondono (anche "nessun volo")
-
-        assert scheduler._admin_alert_sent is False
+        partial = {s.id: [_price(1)] if s.id <= 2 else [_http(403)]
+                   for s in searches}
+        _run_cycle(searches, partial, bot=bot)
+        assert sorted(scheduler._consecutive_failures) == [3, 4]
+        _run_cycle(searches, {s.id: [_price(1)] for s in searches},
+                   bot=bot)
         assert scheduler._consecutive_failures == {}
-        for _ in range(2):
-            _failing_cycle(searches, bot)
-        assert bot.send_message.await_count == 1                   # nuova serie: ancora sotto soglia
-        _failing_cycle(searches, bot)
-        assert bot.send_message.await_count == 2                   # 3° della nuova serie
+        bot.send_message.assert_not_awaited()
 
-    def test_expired_chronic_search_does_not_block_the_recovery(self):
-        """Una ricerca in errore persistente che scade/viene disattivata non tiene l'allarme acceso."""
+    def test_expired_chronic_search_is_forgotten(self):
         bot = _bot()
         stuck, healthy = _search(1), _search(2)
         for _ in range(3):
-            _run_cycle([stuck, healthy], {1: [_http(403)], 2: [_price(1)]}, bot=bot)
-        assert scheduler._admin_alert_sent is True
+            _run_cycle([stuck, healthy],
+                       {1: [_http(403)], 2: [_price(1)]}, bot=bot)
+        assert scheduler._consecutive_failures == {1: 3}
+        _run_cycle([healthy], {2: [_price(1)]}, bot=bot)
+        assert scheduler._consecutive_failures == {}
 
-        _run_cycle([healthy], {2: [_price(1)]}, bot=bot)           # la ricerca 1 non e' piu' attiva
-
-        assert scheduler._admin_alert_sent is False
-
-    def test_alert_is_sent_at_the_end_of_the_cycle_after_every_search(self):
+    def test_provider_notification_sent_at_end_of_cycle(self):
         events = []
         bot = _bot()
-        bot.send_message.side_effect = lambda **kwargs: events.append(("alert",))
+        bot.send_message.side_effect = \
+            lambda **kwargs: events.append(("alert",))
         searches = [_search(1), _search(2), _search(3)]
-        scheduler._consecutive_failures[1] = 2                     # al 3° fallimento: soglia
-
-        cycle = _run_cycle(searches, {1: [_http(403)], 2: [_price(2)], 3: [_price(3)]},
-                           bot=bot, events=events)
-
+        cycle = _run_cycle(
+            searches,
+            {1: [_http(403)], 2: [_price(2)], 3: [_price(3)]},
+            bot=bot, events=events,
+            provider_notifications=[("google_flights", "guasto")])
         assert events.count(("alert",)) == 1
-        assert events[-1] == ("alert",)                            # dopo l'ultimo scraping e commit
+        assert events[-1] == ("alert",)  # dopo scraping e commit
         assert cycle.scrapes == [1, 2, 3]
-        assert sorted(_snapshot_ids(cycle)) == [2, 3]              # le altre ricerche proseguono comunque
+        assert sorted(_snapshot_ids(cycle)) == [2, 3]
+        kwargs = bot.send_message.await_args.kwargs
+        assert kwargs["chat_id"] == scheduler.TELEGRAM_CHAT_ID == 1
+        assert "message_thread_id" not in kwargs  # topic generale
+        assert cycle.provider_mark.call_count == 1
 
-    def test_alert_text_has_only_appropriate_information(self):
-        bot = _bot()
-        error = _error(f"Google ha risposto con un errore (FlightsNotFound / errorHasStatus: "
-                       f"{TECH_SECRET})", cause=FlightsNotFound(TECH_SECRET))
-        searches = [_search(1), _search(2, origin="CAG", destination="PSA")]
-        for _ in range(3):
-            _run_cycle(searches, {1: [error], 2: [error]}, bot=bot)
-
-        text = bot.send_message.await_args.kwargs["text"]
-        assert text.startswith("⚠️ Scraper voli")
-        assert "2 ricerche hanno fallito almeno 3 controlli consecutivi." in text
-        assert "PSA → CAG (1)" in text and "CAG → PSA (1)" in text
-        assert text.endswith("Il monitoraggio continua automaticamente.")
-        for forbidden in ("ScraperError", "FlightsNotFound", "errorHasStatus", "Traceback",
-                          "HTTP", "primp", "timeout", "search_id", "Exception", TECH_SECRET):
-            assert forbidden.lower() not in text.lower(), forbidden
+    def test_provider_send_failure_does_not_break_cycle(self, caplog):
+        bot = MagicMock(send_message=AsyncMock(
+            side_effect=RuntimeError("telegram giu'")))
+        with caplog.at_level(logging.INFO, logger="flight_bot.scheduler"):
+            cycle = _run_cycle(
+                [_search(1), _search(2)],
+                {1: [_http(403)], 2: [_price(9)]}, bot=bot,
+                provider_notifications=[("google_flights", "guasto")])
+        bot.send_message.assert_awaited_once()
+        assert _snapshot_ids(cycle) == [2]  # ciclo completato
+        cycle.provider_mark.assert_not_called()  # resta in attesa
+        assert any("notifica salute provider" in r.getMessage()
+                   and r.exc_info for r in caplog.records
+                   if r.name == "flight_bot.scheduler"
+                   and r.levelno >= logging.ERROR)
 
     def test_technical_details_stay_in_the_logs(self, caplog):
         bot = _bot()
-        error = _error(f"errore {TECH_SECRET}", cause=FlightsNotFound(TECH_SECRET))
-
+        error = _error(
+            f"Google ha risposto con un errore ({TECH_SECRET})",
+            cause=FlightsNotFound(TECH_SECRET))
         with caplog.at_level(logging.INFO, logger="flight_bot.scheduler"):
             for _ in range(3):
                 _run_cycle([_search(1)], {1: [error]}, bot=bot)
-
         assert TECH_SECRET in _scheduler_log_text(caplog)
-        assert TECH_SECRET not in bot.send_message.await_args.kwargs["text"]
-
-    def test_text_for_a_single_search_uses_the_singular(self):
-        text = scheduler._admin_alert_text([_search(1)])
-
-        assert "1 ricerca ha fallito almeno 3 controlli consecutivi." in text
-        assert "PSA → CAG (1)" in text
-
-    def test_route_summary_is_sorted_by_count_and_capped(self):
-        searches = [_search(i, origin="PSA", destination="CAG") for i in range(1, 6)]       # 5
-        searches += [_search(i, origin="CAG", destination="PSA") for i in range(6, 9)]      # 3
-        for n, (o, d) in enumerate([("AAA", "BBB"), ("CCC", "DDD"), ("EEE", "FFF"),
-                                    ("GGG", "HHH")], start=9):                              # 1 ciascuna
-            searches.append(_search(n, origin=o, destination=d))
-
-        text = scheduler._admin_alert_text(searches)
-
-        assert "12 ricerche hanno fallito" in text
-        assert text.index("PSA → CAG (5)") < text.index("CAG → PSA (3)")
-        assert text.count("→") == 5                                 # al massimo 5 rotte elencate
-        assert "e altre 1 rotte" in text                            # 6 rotte distinte: 1 omessa
-
-    def test_alert_send_failure_does_not_break_the_cycle_and_is_retried(self, caplog):
-        bot = MagicMock(send_message=AsyncMock(side_effect=RuntimeError("telegram giu'")))
-        searches = [_search(1), _search(2)]
-        scheduler._consecutive_failures[1] = 2
-
-        with caplog.at_level(logging.INFO, logger="flight_bot.scheduler"):
-            cycle = _run_cycle(searches, {1: [_http(403)], 2: [_price(9)]}, bot=bot)
-
-        bot.send_message.assert_awaited_once()                      # tentato
-        assert _snapshot_ids(cycle) == [2]                          # il ciclo e' stato completato
-        assert scheduler._admin_alert_sent is False                 # NON risulta inviato...
-        assert any("alert amministrativo" in r.getMessage() and r.exc_info
-                   for r in caplog.records if r.name == "flight_bot.scheduler"
-                   and r.levelno >= logging.ERROR)
-
-        bot.send_message.side_effect = None                         # ...Telegram torna su
-        _run_cycle(searches, {1: [_http(403)], 2: [_price(9)]}, bot=bot)
-        assert bot.send_message.await_count == 2                    # riprovato al ciclo dopo
-        assert scheduler._admin_alert_sent is True
-        _run_cycle(searches, {1: [_http(403)], 2: [_price(9)]}, bot=bot)
-        assert bot.send_message.await_count == 2                    # poi niente duplicati
-
-    def test_no_searches_at_all_resets_the_state(self):
-        scheduler._admin_alert_sent = True
-
-        _run_cycle([], {})
-
-        assert scheduler._admin_alert_sent is False
+        bot.send_message.assert_not_awaited()  # nessun testo generico
 
 
 # ------------------------------------------- 5b. nessuna tariffa + consenso ----
@@ -926,7 +820,8 @@ class TestNoFarePlusConsent:
     """Fix B (Alexander 2026-12-20): in _run_cycle Ryanair e' mockato a
     None (nessuna tariffa nelle fasce, risposta valida). Se Google e'
     bloccato da consenso non e' un fallimento tecnico: contatore fermo,
-    nessun alert amministrativo, fasce invariate."""
+    nessun messaggio generico, fasce invariate. Lo stato bloccato
+    provider e' testato in test_provider_health.py."""
 
     def test_repeated_no_fare_consent_never_alerts(self):
         bot = _bot()
@@ -955,7 +850,7 @@ class TestNoFarePlusConsent:
         (_timeout, 3), (lambda: _http(503), 3), (lambda: _http(403), 1),
         (_parser_error, 1),
     ], ids=["timeout", "http503", "http403", "parse"])
-    def test_real_errors_still_count_and_alert(self, error_factory, attempts):
+    def test_real_errors_still_count_without_generic_alert(self, error_factory, attempts):
         bot = _bot()
         searches = [_search(1)]
 
@@ -964,7 +859,7 @@ class TestNoFarePlusConsent:
                            attempts=attempts)
 
         assert scheduler._consecutive_failures == {1: 3}
-        bot.send_message.assert_awaited_once()
+        bot.send_message.assert_not_awaited()
 
 
 # ------------------------------------------------------------- 6. sessione DB ----
@@ -1034,7 +929,7 @@ class TestDatabaseSession:
         assert scheduler._consecutive_failures == {ids[1]: 1}
         engine.dispose()
 
-    def test_real_orm_aggregated_alert_over_several_cycles(self, tmp_path):
+    def test_real_orm_provider_fault_over_several_cycles(self, tmp_path):
         engine = create_engine(f"sqlite:///{tmp_path / 'alert.db'}")
         Base.metadata.create_all(engine)
         Session = sessionmaker(bind=engine, expire_on_commit=False)
@@ -1059,10 +954,15 @@ class TestDatabaseSession:
                  patch.object(scheduler, "maybe_send_alert", AsyncMock()):
                 asyncio.run(scheduler.run_scraping_cycle())
 
+        # PR3: una sola notifica guasto provider (Google, 2 cicli
+        # senza successi), nessuna ripetizione ai cicli seguenti e
+        # nessun alert generico per-ricerca.
         assert bot.send_message.await_count == 1
         text = bot.send_message.await_args.kwargs["text"]
-        assert "6 ricerche hanno fallito" in text
-        assert "PSA → CAG (4)" in text and "CAG → PSA (2)" in text
+        assert "Guasto provider: Google Flights" in text
+        assert "2 cicli consecutivi" in text
+        assert "http HTTP 503" in text
+        assert "Ricerche coinvolte nell'ultimo ciclo: 6" in text
         engine.dispose()
 
 
@@ -1099,6 +999,8 @@ class TestEventLoopStaysResponsive:
                  patch.object(scheduler.random, "uniform", return_value=1.0), \
                  patch.object(scheduler, "scrape_ryanair", return_value=None), \
          patch.object(scheduler, "scrape_google", side_effect=scrape), \
+                 patch.object(scheduler.provider_health, "evaluate",
+                              return_value=[]), \
                  patch.object(scheduler, "maybe_send_alert", AsyncMock()):
                 await scheduler.run_scraping_cycle()
             task.cancel()
@@ -1137,6 +1039,8 @@ def _run_cycle_real_scraper(searches, client):
          patch.object(scheduler.random, "uniform", return_value=1.0), \
          patch.object(scheduler, "scrape_ryanair", return_value=None), \
          patch("scrapers.google_flights._client", client), \
+         patch.object(scheduler.provider_health, "evaluate",
+                      return_value=[]), \
          patch.object(scheduler, "maybe_send_alert", price_alert):
         asyncio.run(scheduler.run_scraping_cycle())
     return SimpleNamespace(events=events, session=session, price_alert=price_alert, bot=bot,
@@ -1281,7 +1185,7 @@ class TestStoreResultIsolation:
         assert dict(cycle.attempts) == {1: 2, 2: 1, 3: 3, 4: 1}  # nessun tentativo perso
         assert cycle.delays == [pytest.approx(60.0), pytest.approx(180.0)]
         assert scheduler._consecutive_failures == {3: 3}         # fallimento definitivo contato
-        bot.send_message.assert_awaited_once()                   # e l'alert aggregato e' stato valutato
+        bot.send_message.assert_not_awaited()                    # nessun alert generico (PR3)
 
     def test_no_false_snapshot_or_price_alert_as_a_consequence(self):
         searches = [_search(1), _search(2), _search(3)]
@@ -1470,13 +1374,14 @@ class TestConnectionReleasedBeforeSlowOperations:
         for position in scrape_positions:
             assert cycle.events[position - 1] == ("commit",), (position, cycle.events)
 
-    def test_connection_is_released_before_the_admin_alert(self):
+    def test_connection_is_released_before_the_provider_notification(self):
         events = []
         bot = _bot()
         bot.send_message.side_effect = lambda **kwargs: events.append(("alert",))
-        scheduler._consecutive_failures[1] = 2
 
-        _run_cycle([_search(1)], {1: [_http(403)]}, bot=bot, events=events)
+        _run_cycle([_search(1)], {1: [_http(403)]}, bot=bot,
+                   events=events,
+                   provider_notifications=[("google_flights", "guasto")])
 
         assert events[-2:] == [("commit",), ("alert",)]
 
@@ -1527,58 +1432,31 @@ class TestConnectionReleasedBeforeSlowOperations:
         engine.dispose()
 
 
-class TestAdminAlertAfterARollback:
+class TestProviderNotificationAfterARollback:
 
-    def test_no_connection_is_held_while_sending_the_admin_alert_even_after_a_failed_commit(self, tmp_path):
-        """
-        Il commit fallisce sull'ULTIMA ricerca, quando quelle in errore persistente sono gia'
-        state scansionate: il rollback fa scadere anche loro. I dati dell'alert vanno quindi
-        letti PRIMA di rilasciare la connessione, altrimenti la rilettura riaprirebbe una
-        transazione che resterebbe aperta durante l'invio (misurato: 1 connessione).
-        """
+    def test_cycle_completes_after_a_failed_commit_without_generic_alert(
+            self, tmp_path):
+        """Il commit fallisce sull'ULTIMA ricerca: il ciclo si chiude
+        comunque, nessuna connessione resta trattenuta e nessun alert
+        generico parte (PR3: un solo ciclo cattivo = degradato, la
+        notifica provider richiede 2 cicli senza successi)."""
         engine, Session, ids = _real_db(tmp_path, 4)
-        scheduler._consecutive_failures.update({ids[0]: 2, ids[1]: 2})   # 1 e 2 arrivano a 3 fallimenti
-        seen = {}
-        bot = MagicMock()
-
-        async def send(**kwargs):
-            seen["in_use"] = engine.pool.checkedout()
-            seen["text"] = kwargs["text"]
-
-        bot.send_message = AsyncMock(side_effect=send)
+        bot = _bot()
         real_snapshot = PriceSnapshot
 
         def snapshot_factory(**kwargs):
             if kwargs["search_id"] == ids[3]:
-                kwargs["price_eur"] = None                       # commit fallito davvero + rollback
+                kwargs["price_eur"] = None  # commit fallito + rollback
             return real_snapshot(**kwargs)
 
-        script = {ids[0]: [_http(403)], ids[1]: [_http(403)], ids[2]: [_price(30.0)], ids[3]: [_price(40.0)]}
+        script = {ids[0]: [_http(403)], ids[1]: [_http(403)],
+                  ids[2]: [_price(30.0)], ids[3]: [_price(40.0)]}
 
-        in_use, _ = _real_cycle(Session, engine, ids, script, bot=bot, price_alert=AsyncMock(),
-                                snapshot_factory=snapshot_factory)
+        _real_cycle(Session, engine, ids, script, bot=bot,
+                    price_alert=AsyncMock(),
+                    snapshot_factory=snapshot_factory)
 
-        assert seen["in_use"] == 0, seen                         # nessuna connessione durante l'invio
-        assert "2 ricerche hanno fallito" in seen["text"]        # i dati sono stati letti correttamente
-        assert set(in_use["scrape"]) == {0}
+        assert engine.pool.checkedout() == 0
+        bot.send_message.assert_not_awaited()
+        assert scheduler._consecutive_failures == {ids[0]: 1, ids[1]: 1}
         engine.dispose()
-
-    def test_only_the_chronic_searches_are_read_for_the_alert(self):
-        """Non si rileggono (N+1) tutte le ricerche: l'alert guarda solo quelle in errore persistente."""
-        searches = [_search(i) for i in range(1, 6)]
-        scheduler._consecutive_failures[2] = 3
-        reads = collections.Counter()
-
-        class Tracked:
-            def __init__(self, inner): self._inner = inner
-            def __getattr__(self, name):
-                reads[(self._inner.id, name)] += 1
-                return getattr(self._inner, name)
-
-        tracked = [Tracked(s) for s in searches]
-        tracked_by_id = {s.id: t for s, t in zip(searches, tracked)}
-
-        asyncio.run(scheduler._update_admin_alert(MagicMock(), _bot(), tracked_by_id))
-
-        read_ids = {search_id for (search_id, _name) in reads}
-        assert read_ids == {2}

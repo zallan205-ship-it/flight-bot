@@ -94,6 +94,8 @@ async def _run_cycle(searches, scrape, *, session=None, price_alert=None):
          patch.object(scheduler, "Bot", return_value=MagicMock(send_message=AsyncMock())), \
          patch.object(scheduler, "_sleep", new=sleep), \
          patch.object(scheduler, "scrape_google", side_effect=scrape), \
+         patch.object(scheduler.provider_health, "evaluate",
+                      return_value=[]), \
          patch.object(scheduler, "maybe_send_alert", price_alert or AsyncMock()):
         await scheduler.run_scraping_cycle()
     return SimpleNamespace(session=session, sleep=sleep)
@@ -349,18 +351,20 @@ class TestOnlyCheckEventSqlInTheScraperThread:
         loop_thread = asyncio.run(scenario())
 
         assert len(statements) > 5                               # il cycle ha davvero usato il DB
-        # Fuori dal loop solo la scrittura del registro esiti, con
-        # sessione propria creata nel worker (review PR #25): la
+        # Nel thread scraper solo la scrittura del registro esiti,
+        # con sessione propria creata nel worker (review PR #25): la
         # flush sta nel thread scraper a fine tentativo, cosi'
         # sopravvive alla cancellazione del chiamante; mai altre
-        # tabelle, mai la sessione condivisa.
-        off_loop = [(thread, stmt) for thread, stmt in statements
-                    if thread != loop_thread]
-        assert off_loop, "registro esiti non scritto fuori dal loop"
+        # tabelle, mai la sessione condivisa. La valutazione salute
+        # provider a fine ciclo (PR3) gira in un thread worker
+        # distinto (asyncio.to_thread), non nel thread scraper.
+        scraper_stmts = [stmt for thread, stmt in statements
+                         if thread.startswith("scraper")]
+        assert scraper_stmts, "registro esiti non scritto nel worker"
         assert all("check_event" in stmt
                    or stmt.strip().split()[0].upper() in
                    {"BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE"}
-                   for _, stmt in off_loop)
+                   for stmt in scraper_stmts)
         assert any(thread.startswith("scraper")
                    for thread, _ in statements)
         assert len(scraper_threads) == 3

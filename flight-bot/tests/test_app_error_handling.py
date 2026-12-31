@@ -326,6 +326,8 @@ def _run_cycle(searches, scrape_results):
          patch.object(scheduler, "Bot"), \
          patch.object(scheduler, "_sleep", new=AsyncMock()), \
          patch.object(scheduler, "scrape_google", side_effect=scrape_outcome) as scrape, \
+         patch.object(scheduler.provider_health, "evaluate",
+                      return_value=[]), \
          patch.object(scheduler, "maybe_send_alert", alert):
         asyncio.run(scheduler.run_scraping_cycle())
     return session, scrape, alert
@@ -500,6 +502,8 @@ class TestSchedulerOtherErrorsAreNotHidden:
         with patch.object(scheduler, "SessionLocal", side_effect=_session_factory(session)), \
              patch.object(scheduler, "Bot"), \
              patch.object(scheduler, "scrape_google", side_effect=[_price(50.0), _price(60.0)]), \
+             patch.object(scheduler.provider_health, "evaluate",
+                          return_value=[]), \
              patch.object(scheduler, "maybe_send_alert", alert), \
              caplog.at_level(logging.INFO, logger="flight_bot.scheduler"):
             asyncio.run(scheduler.run_scraping_cycle())      # nessuna eccezione
@@ -598,6 +602,8 @@ class TestRealScraperChainOnlyNetworkMocked:
         with patch.object(scheduler, "SessionLocal", side_effect=_session_factory(session)), \
              patch.object(scheduler, "Bot"), \
              patch.object(scheduler, "_sleep", new=AsyncMock()) as sleep, \
+             patch.object(scheduler.provider_health, "evaluate",
+                          return_value=[]), \
              patch.object(scheduler, "maybe_send_alert", alert), \
              patch("scrapers.google_flights._client") as client, \
              caplog.at_level(logging.INFO, logger="flight_bot.scheduler"):

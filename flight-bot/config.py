@@ -100,10 +100,11 @@ SCRAPE_INTERVAL_MINUTES_MANUAL = 180
 # giornaliero + quota, Google dal cooldown consenso.
 SCRAPE_FIRST_CYCLE_DELAY_MINUTES = 5
 
-# Fallimenti definitivi consecutivi per ricerca prima dell'alert
-# amministrativo aggregato (scheduler). /stato usa lo stesso valore per
-# contare le ricerche oltre soglia: unica fonte, niente duplicati.
-ADMIN_ALERT_FAILURE_THRESHOLD = 3
+# Fallimenti definitivi consecutivi per ricerca oltre i quali /stato
+# conta la ricerca come cronica. Solo visibilita': dal 2026-12-31
+# (PR3 salute bot) le notifiche sono per provider (provider_health.py,
+# soglie da /soglie), non piu' l'alert amministrativo generico.
+CHRONIC_FAILURE_THRESHOLD = 3
 
 # --- Baseline storiche (per giudicare se un prezzo è conveniente) --------------------
 

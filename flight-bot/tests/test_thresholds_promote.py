@@ -92,10 +92,14 @@ def test_defaults_are_alexander_values(session):
     assert thresholds == Thresholds(drop_pct=5.0, rise_pct=5.0,
                                     cross_source_pct=20.0,
                                     repeat_pct=2.0,
-                                    target_price_eur=50.0)
+                                    target_price_eur=50.0,
+                                    health_cycles=2,
+                                    quota_warning_pct=80.0)
     assert "obiettivo" in format_thresholds(thresholds).lower()
     assert "Ripetizione" in format_thresholds(thresholds)
     assert "2%" in format_thresholds(thresholds)
+    assert "2 cicli" in format_thresholds(thresholds)
+    assert "80%" in format_thresholds(thresholds)
 
 
 def test_save_and_reset_thresholds(session):
@@ -401,6 +405,14 @@ def test_soglie_command_show_change_reset(session):
 
     replies = _run_soglie(session, ["obiettivo", "45€"])
     assert load_thresholds(session).target_price_eur == 45.0
+
+    replies = _run_soglie(session, ["salute", "3"])
+    assert load_thresholds(session).health_cycles == 3
+    assert "/soglie salute 2" in _run_soglie(session, [])[0]
+
+    replies = _run_soglie(session, ["quota", "90"])
+    assert load_thresholds(session).quota_warning_pct == 90.0
+    assert "/soglie quota 80" in _run_soglie(session, [])[0]
 
     replies = _run_soglie(session, ["reset"])
     assert "ripristinate ai default" in replies[0]
