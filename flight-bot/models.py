@@ -9,12 +9,15 @@ Tabelle:
 - red_period_calibration: risultato del ricalcolo automatico della finestra
   ottimale d'acquisto per rotta+periodo rosso, una volta che c'è abbastanza storico.
 - alert_sent: log degli alert già inviati, per evitare duplicati sullo stesso ribasso.
+- check_event: esito di ogni tentativo di provider (registro salute bot,
+  retention 90 giorni), vedi check_events.py.
 """
 from datetime import datetime
 from enum import Enum as PyEnum
 
 from sqlalchemy import (
-    Column, Integer, String, Float, DateTime, Boolean, ForeignKey, Enum, UniqueConstraint
+    Column, Integer, String, Float, DateTime, Boolean, ForeignKey, Enum,
+    Index, UniqueConstraint
 )
 from sqlalchemy.orm import declarative_base, relationship
 
@@ -351,3 +354,39 @@ class AlertConfig(Base):
     value = Column(Float, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow,
                         onupdate=datetime.utcnow)
+
+
+class CheckEvent(Base):
+    """Esito di UN tentativo di provider (registro salute bot, PR2).
+
+    Una riga per tentativo, non per ricerca: outcome price/no_fare/
+    blocked/error, con kind/status_code strutturati per blocked/error
+    (vedi check_events.py per raccolta e classificazione). operation:
+    "scheduled" (ciclo automatico, search_id e cycle_id valorizzati) o
+    "manual_cerca" (/cerca, search_id e cycle_id NULL). checked_at e'
+    UTC naive, come price_snapshot.scraped_at.
+
+    Tabella nuova creata da create_all: migrazione additive, nessuna
+    tabella esistente alterata. Rollback: drop della tabella (il
+    codice precedente non la conosce, nessun dato esistente perso).
+    Retention 90 giorni con prune nel job giornaliero delle 03:00.
+    Volume atteso ~2.500 righe/giorno, ~225k a regime.
+    """
+    __tablename__ = "check_event"
+
+    id = Column(Integer, primary_key=True)
+    checked_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    source = Column(String(32), nullable=False)
+    operation = Column(String(16), nullable=False)
+    search_id = Column(Integer, ForeignKey("monitored_search.id"),
+                       nullable=True)
+    cycle_id = Column(String(32), nullable=True)
+    outcome = Column(String(16), nullable=False)
+    kind = Column(String(64), nullable=True)
+    status_code = Column(Integer, nullable=True)
+
+    __table_args__ = (
+        Index("ix_check_event_source_checked_at", "source", "checked_at"),
+        Index("ix_check_event_search_checked_at", "search_id", "checked_at"),
+        Index("ix_check_event_checked_at", "checked_at"),
+    )

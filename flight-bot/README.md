@@ -50,12 +50,16 @@ menu "/" di Telegram tutti i comandi disponibili.
 
 Salute del bot: `/stato` (solo gruppo configurato) mostra avvio del
 processo, ultimo e prossimo ciclo di controllo, ricerche attive
-(automatiche/promosse/manuali), ultimo prezzo rilevato per fonte con i
-prezzi delle ultime 24 ore, ricerche in errore consecutivo (contatori in
+(automatiche/promosse/manuali), ultimo controllo vero per fonte e
+ultimo prezzo rilevato, ricerche in errore consecutivo (contatori in
 memoria, azzerati a ogni riavvio), quota SerpApi interna usata/residua e
-ultimo alert inviato. Etichette oneste: e' l'ultimo *prezzo*, non
-l'ultimo controllo riuscito — un controllo senza tariffa nelle fasce non
-lascia snapshot e gli esiti dei controlli non sono ancora registrati.
+ultimo alert inviato. Ogni tentativo di provider (ciclo automatico e
+`/cerca`) lascia una riga nel registro esiti `check_event`
+(prezzo / nessuna tariffa / bloccato / errore, con kind e status):
+scrittura best-effort isolata, retention 90 giorni con prune nel job
+giornaliero delle 03:00, tabella additive (rollback = drop). `/stato`
+mostra per fonte ultimo controllo riuscito, ultimo fallimento,
+conteggi esiti e fallimenti per tipo delle ultime 24 ore.
 Il primo ciclo di controllo parte 5 minuti dopo l'avvio del processo
 (non dopo l'intero intervallo di 180 minuti), cosi' un deploy non apre
 una finestra cieca di 3 ore; i cicli seguenti restano ogni 180 minuti.
@@ -127,6 +131,7 @@ auto_routes.py    # tratte automatiche configurabili (default, generazione, sync
 alert_thresholds.py # soglie alert configurabili (default, validazione, DB)
 history.py       # analisi storica prezzi (minimo, convenienza, statistiche)
 health.py        # salute bot per /stato (aggregazioni, stato processo)
+check_events.py  # registro esiti controlli provider (collector, retention)
 models.py         # schema DB (SQLAlchemy)
 db.py              # connessione/sessione DB
 scrapers/
