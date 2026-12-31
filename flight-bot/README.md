@@ -48,6 +48,18 @@ a una ricerca, `/statistiche PSA CAG` a una rotta. Sotto 5 rilevazioni
 lo storico è dichiarato insufficiente. All'avvio il bot registra nel
 menu "/" di Telegram tutti i comandi disponibili.
 
+Salute del bot: `/stato` (solo gruppo configurato) mostra avvio del
+processo, ultimo e prossimo ciclo di controllo, ricerche attive
+(automatiche/promosse/manuali), ultimo prezzo rilevato per fonte con i
+prezzi delle ultime 24 ore, ricerche in errore consecutivo (contatori in
+memoria, azzerati a ogni riavvio), quota SerpApi interna usata/residua e
+ultimo alert inviato. Etichette oneste: e' l'ultimo *prezzo*, non
+l'ultimo controllo riuscito — un controllo senza tariffa nelle fasce non
+lascia snapshot e gli esiti dei controlli non sono ancora registrati.
+Il primo ciclo di controllo parte 5 minuti dopo l'avvio del processo
+(non dopo l'intero intervallo di 180 minuti), cosi' un deploy non apre
+una finestra cieca di 3 ore; i cicli seguenti restano ogni 180 minuti.
+
 Gestione monitoraggi manuali/promossi: `/elenco` mostra per ciascuno i
 pulsanti Modifica/Elimina. `/elimina CHIAVE` (con conferma) disattiva un
 manuale conservando lo storico per le statistiche; un promosso torna
@@ -114,6 +126,7 @@ config.py        # rotte, topic Telegram, periodi rossi di default
 auto_routes.py    # tratte automatiche configurabili (default, generazione, sync)
 alert_thresholds.py # soglie alert configurabili (default, validazione, DB)
 history.py       # analisi storica prezzi (minimo, convenienza, statistiche)
+health.py        # salute bot per /stato (aggregazioni, stato processo)
 models.py         # schema DB (SQLAlchemy)
 db.py              # connessione/sessione DB
 scrapers/

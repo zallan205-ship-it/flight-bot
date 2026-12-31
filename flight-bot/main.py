@@ -8,6 +8,7 @@ from scheduler import start_scheduler, discover_new_weekends, deactivate_expired
 from bot import build_application
 from scrape_runner import shutdown_scrape_runner
 from logging_setup import configure_logging
+import health
 
 configure_logging()
 logger = logging.getLogger(__name__)
@@ -179,6 +180,7 @@ async def _cleanup(scheduler, application, polling_started, application_started)
 
 
 async def main():
+    health.mark_process_started()
     scheduler = None
     application = None
     polling_started = False

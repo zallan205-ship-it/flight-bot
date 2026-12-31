@@ -18,14 +18,16 @@ import asyncio
 import logging
 import random
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from telegram import Bot
 
 from config import (
     AUTO_ROUTES, WEEKENDS_HORIZON_TO_TRACK,
-    SCRAPE_INTERVAL_MINUTES_AUTO, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
+    ADMIN_ALERT_FAILURE_THRESHOLD, SCRAPE_FIRST_CYCLE_DELAY_MINUTES,
+    SCRAPE_INTERVAL_MINUTES_AUTO,
+    TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
 )
 from auto_routes import config_sync_guard, load_config, sync_auto_searches
 from db import SessionLocal
@@ -38,6 +40,7 @@ from scrapers.serpapi import scrape_price as scrape_serpapi
 from alerts import maybe_send_alert
 from calibration import recalibrate, _find_red_period
 from diagnostics import diagnostic_context, emit, emit_exception, new_id
+import health
 
 logger = logging.getLogger("flight_bot.scheduler")
 
@@ -93,10 +96,15 @@ SCRAPE_RETRY_JITTER = 0.20               # ±20% sull'attesa base
 # "nessun volo". Solo in memoria, per scelta: si azzera al riavvio del processo.
 _consecutive_failures: dict[int, int] = {}
 
+# /stato legge i contatori da qui (copia): senza registrazione direbbe
+# "non noto" invece di spacciare uno zero per salute verificata.
+health.register_failure_counts_provider(lambda: dict(_consecutive_failures))
+
 # Una ricerca e' in "errore persistente" dopo ADMIN_ALERT_FAILURE_THRESHOLD fallimenti
 # definitivi consecutivi. L'alert amministrativo e' UNO SOLO per ciclo, aggregato su tutte
 # le ricerche in errore persistente, e non si ripete finche' lo scraper non "recupera".
-ADMIN_ALERT_FAILURE_THRESHOLD = 3
+# ADMIN_ALERT_FAILURE_THRESHOLD sta in config.py (unica fonte, la usa
+# anche /stato); qui resta importata col suo nome storico.
 ADMIN_ALERT_MAX_ROUTES = 5               # rotte elencate nel messaggio
 # Stato GLOBALE dell'alert (distinto dai contatori per ricerca): True = alert gia' inviato
 # per l'attuale serie di errori. Torna False solo quando NESSUNA ricerca e' piu' in errore
@@ -605,6 +613,7 @@ async def _run_pass(session, bot: Bot, searches: list[MonitoredSearch], *, cycle
 
 
 async def run_scraping_cycle():
+    health.mark_cycle_started()
     cycle_id = new_id()
     correlation_ids = {}
     session = SessionLocal()
@@ -651,6 +660,7 @@ async def run_scraping_cycle():
         await _update_admin_alert(session, bot, searches_by_id)
     finally:
         session.close()
+        health.mark_cycle_finished()
 
 
 def deactivate_expired_searches():
@@ -691,7 +701,16 @@ def start_scheduler() -> AsyncIOScheduler:
     scheduler = AsyncIOScheduler()
     scheduler.add_job(discover_new_weekends, "cron", hour=3, minute=0)
     scheduler.add_job(deactivate_expired_searches, "cron", hour=3, minute=30)
-    scheduler.add_job(run_scraping_cycle, "interval", minutes=SCRAPE_INTERVAL_MINUTES_AUTO)
+    # Primo ciclo SCRAPE_FIRST_CYCLE_DELAY_MINUTES dopo l'avvio invece
+    # che dopo l'intero intervallo: niente finestra cieca post-deploy
+    # (decisione Alexander 2026-12-31). I cicli seguenti restano ogni
+    # SCRAPE_INTERVAL_MINUTES_AUTO, ancorati a questo primo orario.
+    first_cycle = datetime.now(timezone.utc) + timedelta(
+        minutes=SCRAPE_FIRST_CYCLE_DELAY_MINUTES)
+    job = scheduler.add_job(
+        run_scraping_cycle, "interval",
+        minutes=SCRAPE_INTERVAL_MINUTES_AUTO, next_run_time=first_cycle)
+    health.register_scraping_job(job)
     scheduler.add_job(weekly_recalibration, "cron", day_of_week="mon", hour=4, minute=0)
     scheduler.start()
     return scheduler

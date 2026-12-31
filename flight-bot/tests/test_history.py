@@ -311,7 +311,7 @@ class TestCommandMenu:
         assert handled == menu
         assert menu == {"monitora", "cerca", "elenco", "elimina",
                         "modifica", "automatiche", "soglie",
-                        "statistiche"}
+                        "statistiche", "stato"}
 
     def test_descriptions_in_italian_and_present(self):
         for name, description in bot_module.BOT_COMMANDS:
