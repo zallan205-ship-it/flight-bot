@@ -110,21 +110,30 @@ def reserve_request(session_factory=None, now: datetime | None = None,
         session.close()
 
 
+def usage_from_session(session, now: datetime | None = None) -> dict[str, int]:
+    """Conteggi correnti {mese, ora} su una sessione esistente (/stato).
+
+    Non chiude la sessione: e' del chiamante. Le chiavi di periodo sono
+    ora locale del server, le stesse usate da reserve_request.
+    """
+    now = now or datetime.now()
+    month_key, hour_key = _period_keys(now)
+    rows = {
+        row.period_key: row.request_count
+        for row in session.query(SerpApiQuotaUsage)
+        .filter(SerpApiQuotaUsage.period_key.in_([month_key, hour_key]))
+        .all()
+    }
+    return {"month": rows.get(month_key, 0), "hour": rows.get(hour_key, 0)}
+
+
 def usage(session_factory=None, now: datetime | None = None) -> dict[str, int]:
     """Conteggi correnti {mese, ora} per diagnostica/test."""
     if session_factory is None:
         from db import SessionLocal
         session_factory = SessionLocal
-    now = now or datetime.now()
-    month_key, hour_key = _period_keys(now)
     session = session_factory()
     try:
-        rows = {
-            row.period_key: row.request_count
-            for row in session.query(SerpApiQuotaUsage)
-            .filter(SerpApiQuotaUsage.period_key.in_([month_key, hour_key]))
-            .all()
-        }
-        return {"month": rows.get(month_key, 0), "hour": rows.get(hour_key, 0)}
+        return usage_from_session(session, now=now)
     finally:
         session.close()

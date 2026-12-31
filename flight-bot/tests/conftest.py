@@ -171,3 +171,19 @@ def sample_parsed_flight_three_stops():
     flight.flights = [seg1, seg2, seg3]
     
     return flight
+
+
+@pytest.fixture(autouse=True)
+def _reset_health_state():
+    """Lo stato salute in memoria (avvio, cicli, job) non filtra tra test.
+
+    Il provider dei contatori errori resta registrato (lo fa scheduler
+    all'import): vedi health._reset_state.
+    """
+    def _clear():
+        module = sys.modules.get("health")
+        if module is not None:
+            module._reset_state()
+    _clear()
+    yield
+    _clear()

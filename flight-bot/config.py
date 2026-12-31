@@ -92,6 +92,19 @@ RED_PERIODS: list[RedPeriod] = [
 SCRAPE_INTERVAL_MINUTES_AUTO = 180
 SCRAPE_INTERVAL_MINUTES_MANUAL = 180
 
+# Primo ciclo di controllo dopo l'avvio del processo (decisione Alexander
+# 2026-12-31, PR1 salute bot): senza, il job interval parte dopo 180
+# minuti e ogni deploy apre una finestra cieca di 3 ore senza controlli
+# ne' modo di verificarli da /stato. Costo trascurabile: Ryanair usa il
+# calendario mensile in cache, SerpApi resta protetta da claim
+# giornaliero + quota, Google dal cooldown consenso.
+SCRAPE_FIRST_CYCLE_DELAY_MINUTES = 5
+
+# Fallimenti definitivi consecutivi per ricerca prima dell'alert
+# amministrativo aggregato (scheduler). /stato usa lo stesso valore per
+# contare le ricerche oltre soglia: unica fonte, niente duplicati.
+ADMIN_ALERT_FAILURE_THRESHOLD = 3
+
 # --- Baseline storiche (per giudicare se un prezzo è conveniente) --------------------
 
 # Baseline "periodo normale": guarda ai prezzi della stessa rotta rilevati negli

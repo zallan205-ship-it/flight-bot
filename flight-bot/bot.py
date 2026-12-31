@@ -51,6 +51,13 @@ Comandi Telegram per la gestione dei monitoraggi.
       economici/cari. /statistiche CHIAVE limita a una ricerca,
       /statistiche ORIGINE DESTINAZIONE a una rotta.
 
+  /stato
+      Salute del bot dai dati esistenti: avvio processo, ultimo e
+      prossimo ciclo di controllo, ricerche attive, ultimo prezzo
+      rilevato per fonte (non l'ultimo controllo: un controllo senza
+      tariffa non lascia prezzo), ricerche in errore consecutivo,
+      quota SerpApi residua, ultimo alert. Solo nel gruppo configurato.
+
   Pulsante "⭐ Promuovi" negli alert automatici: promuove la ricerca a
   monitoraggio completo, come /monitora CHIAVE.
 
@@ -65,10 +72,11 @@ Comandi Telegram per la gestione dei monitoraggi.
   pulizia automatica dei duplicati esistenti e nessun gate alert
   tra ricerche gemelle.
 """
+import asyncio
 import logging
 import re
 import secrets
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from telegram import (Update, ForceReply, InlineKeyboardButton,
                       InlineKeyboardMarkup, MessageEntity)
@@ -76,7 +84,9 @@ from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
                           ContextTypes, MessageHandler, filters)
 
 from config import (
-    AUTO_ROUTES, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TOPIC_MANUAL,
+    ADMIN_ALERT_FAILURE_THRESHOLD, AUTO_ROUTES, SERPAPI_HOURLY_LIMIT,
+    SERPAPI_MONTHLY_LIMIT,
+    TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TOPIC_MANUAL,
     SEARCH_MAX_OPTIONS, SEARCH_TIME_WINDOW_HOURS, WEEKENDS_HORIZON_TO_TRACK,
 )
 from auto_routes import (
@@ -90,6 +100,8 @@ from alert_thresholds import (
 )
 from db import SessionLocal
 from history import MIN_HISTORY_SAMPLES, route_statistics
+import health
+from quota_manager import usage_from_session as _serpapi_usage
 from models import (
     AlertDedupState, MonitoredSearch, MonitorType, build_flight_key,
     bump_dedup_reset_revision, bump_lifecycle_revision,
@@ -2595,6 +2607,64 @@ async def statistiche(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text)
 
 
+async def stato(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Salute del bot dai dati esistenti (PR1 salute, 2026-12-31).
+
+    Solo nel gruppo configurato, come /automatiche e /soglie. Sola
+    lettura, nessuna migrazione: ultimo prezzo per fonte (etichettato
+    come prezzo, non come controllo), contatori errori in memoria,
+    quota SerpApi, ultimo alert, avvio e cicli dal processo corrente.
+    """
+    chat = update.effective_chat
+    if chat is None or chat.id != TELEGRAM_CHAT_ID:
+        await update.message.reply_text(
+            "Questo comando è disponibile solo nel gruppo configurato del bot.")
+        return
+    if context.args:
+        await update.message.reply_text("Uso: /stato (senza argomenti)")
+        return
+    # Stato in memoria letto qui, sull'event loop; le letture DB
+    # sincrone vanno in un thread worker con sessione propria, per non
+    # bloccare polling e altre coroutine (review PR #24).
+    last_started, last_finished = health.last_cycle()
+    state = (
+        health.process_started_at(), last_started, last_finished,
+        health.next_cycle_at(), health.failure_counts(),
+    )
+    try:
+        text = await asyncio.to_thread(_stato_text, *state)
+    except Exception:
+        logger.exception("Comando /stato fallito")
+        await update.message.reply_text(
+            "Non sono riuscito a leggere lo stato del bot. Riprova più tardi.")
+        return
+    await update.message.reply_text(text)
+
+
+def _stato_text(started_at, last_started, last_finished, next_cycle,
+                failures) -> str:
+    """Letture DB di /stato (thread worker, sessione propria)."""
+    session = SessionLocal()
+    try:
+        now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+        report = health.collect_health(
+            session,
+            now_utc=now_utc,
+            quota_usage=_serpapi_usage(session),
+            quota_month_limit=SERPAPI_MONTHLY_LIMIT,
+            quota_hour_limit=SERPAPI_HOURLY_LIMIT,
+            started_at=started_at,
+            last_cycle_started_at=last_started,
+            last_cycle_finished_at=last_finished,
+            next_cycle=next_cycle,
+            failures=failures,
+            chronic_threshold=ADMIN_ALERT_FAILURE_THRESHOLD,
+        )
+        return health.format_health(report, now_utc=now_utc)
+    finally:
+        session.close()
+
+
 # Tutti i comandi del bot, unica fonte per handler e menu Telegram:
 # digitando "/" devono comparire TUTTI i suggerimenti, vecchi e nuovi
 # (richiesta Alexander 2026-12-19). Aggiungere un comando qui e nel
@@ -2609,6 +2679,7 @@ BOT_COMMANDS = (
     ("automatiche", "Mostra/modifica giorni e fasce delle tratte automatiche"),
     ("soglie", "Mostra/modifica soglie alert e prezzo obiettivo"),
     ("statistiche", "Statistiche storiche: minimo, media, mesi più economici/cari"),
+    ("stato", "Salute del bot: cicli, ultimo prezzo per fonte, errori, quota SerpApi"),
 )
 
 _COMMAND_HANDLERS = {
@@ -2620,6 +2691,7 @@ _COMMAND_HANDLERS = {
     "automatiche": automatiche,
     "soglie": soglie,
     "statistiche": statistiche,
+    "stato": stato,
 }
 
 
