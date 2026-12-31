@@ -266,6 +266,20 @@ def _scrape_serpapi_recorded(*args, **kwargs):
         "serpapi", scrape_serpapi, *args, **kwargs)
 
 
+def _scrape_and_flush_events(use_serpapi, *args, **kwargs):
+    """Tentativo provider + flush registro, tutto nel thread worker.
+
+    La flush sta qui e non nel chiamante async (review PR #25): se
+    _run_pass viene cancellato mentre il provider e' in corso, il
+    worker termina comunque e registra l'esito raccolto.
+    """
+    try:
+        func = _scrape_serpapi_recorded if use_serpapi else _scrape_with_fallback
+        return func(*args, **kwargs)
+    finally:
+        check_events.flush_current_events(SessionLocal)
+
+
 def _scrape_with_fallback(origin, destination, departure_date, return_date, **kwargs):
     """Ryanair diretta prima (calendario mensile, poche richieste); se la
     tratta/data non e' venduta da Ryanair o la fonte fallisce, Google Flights.
@@ -473,7 +487,7 @@ async def _scrape_search(session, search: MonitoredSearch):
 
     # La chiamata e' sincrona e bloccante (rete): fuori dall'event loop, una alla volta.
     return await run_scrape(
-        _scrape_serpapi_recorded if use_serpapi else _scrape_with_fallback,
+        _scrape_and_flush_events, use_serpapi,
         origin, destination,
         departure_date, return_date,
         earliest_departure_hour=earliest_departure_hour,

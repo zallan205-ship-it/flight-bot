@@ -23,8 +23,9 @@ thread scraper, e la lista degli eventi e' condivisa col chiamante).
 I wrapper in scheduler.py/bot.py registrano l'esito di ogni tentativo
 con `record_attempt()`/`record_error()`; fuori da un collector la
 registrazione e' un no-op (chiamate dirette agli scraper, test).
-Scheduler/bot scrivono gli eventi raccolti a fine tentativo con
-`persist_events()`, in modo BEST-EFFORT isolato: se il registro
+Il thread worker scrive gli eventi raccolti a fine tentativo con
+`flush_current_events()` (cosi' sopravvivono alla cancellazione
+del chiamante), in modo BEST-EFFORT isolato: se il registro
 fallisce, scraping e alert proseguono e l'errore va nei log (mai
 nascosto, mai bloccante).
 
@@ -247,6 +248,46 @@ def persist_events(session, events: list[CollectedEvent]) -> bool:
                 "fallito a sua volta")
         return False
     return True
+
+
+def flush_current_events(session_factory) -> bool:
+    """Persiste gli eventi del collector corrente, best-effort.
+
+    Chiamata dal thread worker subito dopo il tentativo provider
+    (review PR #25): se la coroutine che attende viene cancellata
+    mentre il provider e' in corso, il worker termina comunque e
+    questa flush registra l'esito; un finally nel chiamante
+    cancellato girerebbe troppo presto. Gli eventi scritti vengono
+    rimossi dal collector, cosi' la persistenza del chiamante non li
+    duplica. Sessione propria creata qui, nel worker. Non solleva
+    mai: risultato ed eccezione del provider restano invariati.
+    """
+    try:
+        state = _current.get()
+        if state is None or not state.events:
+            return True
+        collected = list(state.events)
+        del state.events[:]
+    except Exception:
+        logger.exception(
+            "Flush registro esiti controlli fallita: scraping e "
+            "alert proseguono senza registro per questo tentativo")
+        return False
+    try:
+        session = session_factory()
+    except Exception:
+        logger.exception(
+            "Flush registro esiti controlli fallita: scraping e "
+            "alert proseguono senza registro per questo tentativo")
+        return False
+    try:
+        return persist_events(session, collected)
+    finally:
+        try:
+            session.close()
+        except Exception:
+            logger.exception(
+                "Chiusura sessione flush registro esiti fallita")
 
 
 def prune_check_events(session, *, now_utc: datetime | None = None,

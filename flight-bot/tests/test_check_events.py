@@ -9,6 +9,7 @@ controllo vero e statistiche fallimenti base.
 """
 import asyncio
 import os
+import threading
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, Mock
 
@@ -347,6 +348,41 @@ class TestSchedulerIntegration:
         # Snapshot salvato nonostante il registro rotto.
         assert session.query(PriceSnapshot).count() == 1
 
+    def test_cancelled_run_pass_still_persists_event(
+            self, session_factory, monkeypatch):
+        # Review PR #25: cancellazione del chiamante mentre il
+        # provider e' in corso non deve perdere l'esito raccolto:
+        # la flush sta nel thread worker.
+        monkeypatch.setattr(scheduler, "SessionLocal", session_factory)
+        session = session_factory()
+        search = make_search(session)
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocking_ryanair(*args, **kwargs):
+            started.set()
+            assert release.wait(timeout=10)
+            return price()
+
+        monkeypatch.setattr(scheduler, "scrape_ryanair", blocking_ryanair)
+
+        async def scenario():
+            task = asyncio.create_task(scheduler._run_pass(
+                session, MagicMock(), [search], cycle_id="f" * 32))
+            assert await asyncio.to_thread(started.wait, 10)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            release.set()
+            # Sentinella sullo stesso runner seriale: quando gira, il
+            # worker precedente (provider + flush) ha finito.
+            await scheduler.run_scrape(lambda: None)
+            with session_factory() as s:
+                return stored(s)
+
+        assert asyncio.run(scenario()) == [
+            ("ryanair", "price", None, "scheduled", search.id, "f" * 32)]
+
 
 class TestCercaIntegration:
     def _run_cerca(self, monkeypatch, session_factory):
@@ -386,6 +422,41 @@ class TestCercaIntegration:
             ("ryanair", "no_fare", None, "manual_cerca", None, None),
             ("serpapi", "error", "auth", "manual_cerca", None, None),
         ]
+
+    def test_cancelled_cerca_still_persists_event(
+            self, monkeypatch, session_factory):
+        # Come lo scheduler: flush nel worker, esito conservato
+        # anche se _execute_cerca viene cancellato in attesa.
+        monkeypatch.setattr(bot_module, "SessionLocal", session_factory)
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocking_ryanair(*args, **kwargs):
+            started.set()
+            assert release.wait(timeout=10)
+            return price()
+
+        monkeypatch.setattr(bot_module, "_ryanair_price", blocking_ryanair)
+
+        async def reply_text(text, **kwargs):
+            return None
+
+        async def scenario():
+            task = asyncio.create_task(bot_module._execute_cerca(
+                reply_text, "PSA", "CAG", DEP, RET))
+            assert await asyncio.to_thread(started.wait, 10)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            release.set()
+            # Sentinella sullo stesso runner seriale: quando gira, il
+            # worker precedente (provider + flush) ha finito.
+            await scheduler.run_scrape(lambda: None)
+            with session_factory() as s:
+                return stored(s)
+
+        assert asyncio.run(scenario()) == [
+            ("ryanair", "price", None, "manual_cerca", None, None)]
 
 
 # -------------------------------------------------------------- prune ----

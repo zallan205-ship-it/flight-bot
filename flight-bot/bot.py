@@ -457,6 +457,19 @@ def search_options(origin, destination, departure_date, return_date=None,
             if _departure_in_window(o.departure_time, fascia)][:max_results]
 
 
+def _search_options_and_flush_events(*args, **kwargs):
+    """search_options + flush registro, tutto nel thread worker.
+
+    Come nello scheduler (review PR #25): se _execute_cerca viene
+    cancellato mentre il provider e' in corso, il worker termina
+    comunque e registra l'esito raccolto.
+    """
+    try:
+        return search_options(*args, **kwargs)
+    finally:
+        check_events.flush_current_events(SessionLocal)
+
+
 async def monitora(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         args, note = _split_note_arg(context.args or [])
@@ -786,7 +799,7 @@ async def _execute_cerca(reply_text, origin, destination, departure,
                 check_events.collector(
                     operation=check_events.OPERATION_MANUAL_CERCA) \
                 as collected_events:
-            opzioni = await run_scrape(search_options, origin, destination, departure, return_date,
+            opzioni = await run_scrape(_search_options_and_flush_events, origin, destination, departure, return_date,
                                        max_results=SEARCH_MAX_OPTIONS,
                                        fascia=fascia)
     except ScraperError:

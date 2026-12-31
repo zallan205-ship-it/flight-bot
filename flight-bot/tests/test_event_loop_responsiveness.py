@@ -261,7 +261,7 @@ class _ThreadSpy:
         return getattr(self._inner, name)
 
 
-class TestNoDatabaseInTheScraperThread:
+class TestOnlyCheckEventSqlInTheScraperThread:
 
     def test_only_simple_values_reach_the_scraper(self):
         captured = {}
@@ -313,8 +313,8 @@ class TestNoDatabaseInTheScraperThread:
         assert set(session_threads) == {loop_thread}            # sessione: solo nel loop
         assert scraper_threads and all(t.startswith("scraper") for t in scraper_threads)
 
-    def test_no_sql_statement_is_issued_from_the_scraper_thread(self, tmp_path):
-        """Con ORM, pool e alerts.py REALI: nessuna istruzione SQL parte dal thread dello scraper."""
+    def test_only_check_event_sql_is_issued_from_the_scraper_thread(self, tmp_path):
+        """Con ORM, pool e alerts.py REALI: dal thread scraper parte solo la flush check_event."""
         engine = create_engine(f"sqlite:///{tmp_path / 'threads.db'}", pool_pre_ping=True)
         Base.metadata.create_all(engine)
         Session = sessionmaker(bind=engine, expire_on_commit=False)
@@ -349,9 +349,11 @@ class TestNoDatabaseInTheScraperThread:
         loop_thread = asyncio.run(scenario())
 
         assert len(statements) > 5                               # il cycle ha davvero usato il DB
-        # Fuori dal loop solo la scrittura del registro esiti, dal
-        # thread worker con sessione propria (review PR #25): mai
-        # dal thread scraper, mai altre tabelle.
+        # Fuori dal loop solo la scrittura del registro esiti, con
+        # sessione propria creata nel worker (review PR #25): la
+        # flush sta nel thread scraper a fine tentativo, cosi'
+        # sopravvive alla cancellazione del chiamante; mai altre
+        # tabelle, mai la sessione condivisa.
         off_loop = [(thread, stmt) for thread, stmt in statements
                     if thread != loop_thread]
         assert off_loop, "registro esiti non scritto fuori dal loop"
@@ -359,8 +361,8 @@ class TestNoDatabaseInTheScraperThread:
                    or stmt.strip().split()[0].upper() in
                    {"BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE"}
                    for _, stmt in off_loop)
-        assert not any(thread.startswith("scraper")
-                       for thread, _ in statements)
+        assert any(thread.startswith("scraper")
+                   for thread, _ in statements)
         assert len(scraper_threads) == 3
         assert all(t.startswith("scraper") for t in scraper_threads)
         engine.dispose()
