@@ -52,11 +52,12 @@ Comandi Telegram per la gestione dei monitoraggi.
       /statistiche ORIGINE DESTINAZIONE a una rotta.
 
   /stato
-      Salute del bot dai dati esistenti: avvio processo, ultimo e
-      prossimo ciclo di controllo, ricerche attive, ultimo prezzo
-      rilevato per fonte (non l'ultimo controllo: un controllo senza
-      tariffa non lascia prezzo), ricerche in errore consecutivo,
-      quota SerpApi residua, ultimo alert. Solo nel gruppo configurato.
+      Salute del bot: avvio processo, ultimo e prossimo ciclo di
+      controllo, ricerche attive, ultimo controllo vero per fonte dal
+      registro esiti check_event (riuscito/fallimento, conteggi 24h,
+      fallimenti per tipo) e ultimo prezzo rilevato, ricerche in
+      errore consecutivo, quota SerpApi residua, ultimo alert. Solo
+      nel gruppo configurato.
 
   Pulsante "⭐ Promuovi" negli alert automatici: promuove la ricerca a
   monitoraggio completo, come /monitora CHIAVE.
@@ -100,6 +101,7 @@ from alert_thresholds import (
 )
 from db import SessionLocal
 from history import MIN_HISTORY_SAMPLES, route_statistics
+import check_events
 import health
 from quota_manager import usage_from_session as _serpapi_usage
 from models import (
@@ -422,8 +424,11 @@ def search_options(origin, destination, departure_date, return_date=None,
     automatici PSA<->CAG nello scheduler.
     """
     try:
-        result = _ryanair_price(origin, destination, departure_date,
-                                return_date, direct_only=True)
+        result = check_events.recorded_attempt(
+            "ryanair", _ryanair_price, origin, destination,
+            departure_date, return_date, direct_only=True,
+            classify=lambda r: r if r is not None and _departure_in_window(
+                r.departure_time, fascia) else None)
     except ScraperError:
         logger.warning(
             "/cerca: fonte Ryanair non disponibile per %s->%s, provo SerpApi",
@@ -441,11 +446,28 @@ def search_options(origin, destination, departure_date, return_date=None,
     # di scegliere la fonte, altrimenti un volo Ryanair mattutino
     # bloccherebbe il fallback SerpApi con opzioni serali valide
     # (review CodeRabbit PR #21). Filtro prima del limite risultati.
-    options = _serpapi_options(
+    options = check_events.recorded_attempt(
+        "serpapi", _serpapi_options,
         origin, destination, departure_date, return_date,
-        max_results=max_results if fascia is None else max_results * 4)
+        max_results=max_results if fascia is None else max_results * 4,
+        classify=lambda opts: [o for o in opts
+                               if _departure_in_window(
+                                   o.departure_time, fascia)])
     return [o for o in options
             if _departure_in_window(o.departure_time, fascia)][:max_results]
+
+
+def _search_options_and_flush_events(*args, **kwargs):
+    """search_options + flush registro, tutto nel thread worker.
+
+    Come nello scheduler (review PR #25): se _execute_cerca viene
+    cancellato mentre il provider e' in corso, il worker termina
+    comunque e registra l'esito raccolto.
+    """
+    try:
+        return search_options(*args, **kwargs)
+    finally:
+        check_events.flush_current_events(SessionLocal)
 
 
 async def monitora(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -734,17 +756,50 @@ async def cerca(update: Update, context: ContextTypes.DEFAULT_TYPE):
                          departure, return_date)
 
 
+async def _persist_cerca_events(events) -> None:
+    """Scrive gli esiti /cerca nel registro, best-effort fuori dal loop.
+
+    Sessione propria creata nel thread worker; un fallimento del
+    registro (loggato da check_events.persist_events) non cambia la
+    risposta all'utente. Nessun evento raccolto (es. search_options
+    sostituita nei test, runner chiuso prima di partire) = nessuna
+    scrittura.
+    """
+    if not events:
+        return
+
+    def _write():
+        session = SessionLocal()
+        try:
+            check_events.persist_events(session, events)
+        finally:
+            session.close()
+
+    try:
+        await asyncio.to_thread(_write)
+    except Exception:
+        logger.exception(
+            "Scrittura registro esiti /cerca fallita: risposta "
+            "all'utente invariata")
+
+
 async def _execute_cerca(reply_text, origin, destination, departure,
                          return_date, fascia=None):
     """Ricerca /cerca condivisa tra forma testuale e guidata."""
     await reply_text("Cerco voli senza scali, un momento...")
 
     correlation_id = new_id()
+    collected_events = []
     try:
         # Chiamata sincrona e bloccante (rete): fuori dall'event loop, una alla volta.
+        # Collector registro esiti: operation manual_cerca, nessun
+        # search_id/ciclo; gli eventi si scrivono best-effort sotto.
         with diagnostic_context(operation="manual_search", correlation_id=correlation_id,
-                                search_id=None, attempt=1):
-            opzioni = await run_scrape(search_options, origin, destination, departure, return_date,
+                                search_id=None, attempt=1), \
+                check_events.collector(
+                    operation=check_events.OPERATION_MANUAL_CERCA) \
+                as collected_events:
+            opzioni = await run_scrape(_search_options_and_flush_events, origin, destination, departure, return_date,
                                        max_results=SEARCH_MAX_OPTIONS,
                                        fascia=fascia)
     except ScraperError:
@@ -756,6 +811,7 @@ async def _execute_cerca(reply_text, origin, destination, departure,
             "/cerca: errore tecnico dello scraper (%s -> %s, partenza %s, ritorno %s)",
             origin, destination, departure, return_date,
         )
+        await _persist_cerca_events(collected_events)
         await reply_text(
             "Non sono riuscito a recuperare i voli in questo momento. Riprova più tardi."
         )
@@ -775,9 +831,11 @@ async def _execute_cerca(reply_text, origin, destination, departure,
         emit_exception("unexpected_manual_search_exception", e, stage="scrape",
                        operation="manual_search", correlation_id=correlation_id,
                        search_id=None, attempt=1)
+        await _persist_cerca_events(collected_events)
         await reply_text(f"Errore durante la ricerca: {e}")
         return
 
+    await _persist_cerca_events(collected_events)
     if not opzioni:
         await reply_text(
             "Nessun volo senza scali trovato per questa data (o il volo non è ancora "
@@ -2608,12 +2666,13 @@ async def statistiche(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def stato(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Salute del bot dai dati esistenti (PR1 salute, 2026-12-31).
+    """Salute del bot (PR1+PR2 salute, 2026-12-31).
 
     Solo nel gruppo configurato, come /automatiche e /soglie. Sola
-    lettura, nessuna migrazione: ultimo prezzo per fonte (etichettato
-    come prezzo, non come controllo), contatori errori in memoria,
-    quota SerpApi, ultimo alert, avvio e cicli dal processo corrente.
+    lettura: ultimo controllo vero per fonte dal registro esiti
+    check_event (retention 90 giorni) e ultimo prezzo, contatori
+    errori in memoria, quota SerpApi, ultimo alert, avvio e cicli
+    dal processo corrente.
     """
     chat = update.effective_chat
     if chat is None or chat.id != TELEGRAM_CHAT_ID:
@@ -2679,7 +2738,7 @@ BOT_COMMANDS = (
     ("automatiche", "Mostra/modifica giorni e fasce delle tratte automatiche"),
     ("soglie", "Mostra/modifica soglie alert e prezzo obiettivo"),
     ("statistiche", "Statistiche storiche: minimo, media, mesi più economici/cari"),
-    ("stato", "Salute del bot: cicli, ultimo prezzo per fonte, errori, quota SerpApi"),
+    ("stato", "Salute del bot: cicli, ultimo controllo per fonte, errori, quota SerpApi"),
 )
 
 _COMMAND_HANDLERS = {

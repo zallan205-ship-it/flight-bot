@@ -151,12 +151,13 @@ class TestFormatHealth:
         text = self._seeded_text(session)
         assert "Ricerche attive: 3 (1 automatica, 1 promossa, 1 manuale)" in text
         # 04:00 UTC -> 05:00 CET; Google 18/12 05:45 UTC -> 06:45 CET.
-        assert "Ryanair: 31/12/2026 05:00 CET (2 h fa)" in text
-        assert "Google Flights: 18/12/2026 06:45 CET (13 giorni fa)" in text
-        assert "SerpApi: nessun prezzo mai rilevato" in text
-        # Il punto della PR: prezzo, non controllo riuscito.
-        assert "non e' l'ultimo controllo" in text
-        assert "non sono ancora registrati" in text
+        assert "ultimo prezzo: 31/12/2026 05:00 CET (2 h fa)" in text
+        assert "ultimo prezzo: 18/12/2026 06:45 CET (13 giorni fa)" in text
+        assert "SerpApi: nessun controllo registrato" in text
+        assert "ultimo prezzo: nessun prezzo mai rilevato" in text
+        # Registro esiti vuoto: dichiarato, non uno zero finto (PR2).
+        assert "registro esiti controlli e' ancora vuoto" in text
+        assert "non sono ricostruibili" in text
         assert "Quota SerpApi interna: mese 6/200 usate, 194 residue" in text
         assert "ora 0/40 usate, 40 residue" in text
         assert "Ultimo alert inviato: nessuno" in text
@@ -168,7 +169,7 @@ class TestFormatHealth:
         report = collect(session, now_utc=datetime(2026, 7, 1, 6, 0))
         text = health.format_health(
             report, now_utc=datetime(2026, 7, 1, 6, 0))
-        assert "Ryanair: 01/07/2026 06:00 CEST (2 h fa)" in text
+        assert "ultimo prezzo: 01/07/2026 06:00 CEST (2 h fa)" in text
 
     def test_quota_zero_and_exhausted(self, session):
         text = self._seeded_text(

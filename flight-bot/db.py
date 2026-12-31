@@ -33,8 +33,9 @@ _ADDITIVE_COLUMNS = [
 def init_db():
     """Crea le tabelle se non esistono già. Da chiamare una volta al primo avvio.
 
-    Oltre a create_all (che crea anche la nuova tabella
-    auto_route_config), aggiunge in modo idempotente le colonne
+    Oltre a create_all (che crea anche le tabelle additive nuove,
+    es. auto_route_config e check_event), aggiunge in modo
+    idempotente le colonne
     elencate in _ADDITIVE_COLUMNS se le tabelle esistono gia' senza.
     """
     Base.metadata.create_all(engine)

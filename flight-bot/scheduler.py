@@ -3,7 +3,8 @@ Scheduler principale (APScheduler). Tre job:
 
 1. discover_new_weekends (giornaliero): allinea i MonitoredSearch automatici
    (weekend a Pisa e a Cagliari, giorni/fasce configurabili da /automatiche,
-   vedi auto_routes.py) all'orizzonte di tracking.
+   vedi auto_routes.py) all'orizzonte di tracking e pota il registro
+   esiti check_event oltre la retention di 90 giorni.
    Questo è anche il punto in cui, appena una compagnia "rilascia" un volo per
    una nuova data (cioè appena Google Flights/eDreams iniziano a restituire un
    prezzo invece di "nessun volo trovato"), la ricerca passa da assente a
@@ -40,6 +41,7 @@ from scrapers.serpapi import scrape_price as scrape_serpapi
 from alerts import maybe_send_alert
 from calibration import recalibrate, _find_red_period
 from diagnostics import diagnostic_context, emit, emit_exception, new_id
+import check_events
 import health
 
 logger = logging.getLogger("flight_bot.scheduler")
@@ -68,6 +70,23 @@ def discover_new_weekends():
                 red_period_finder=_find_red_period,
             )
             session.commit()
+        # Retention registro esiti controlli (90 giorni, PR2 salute):
+        # stesso job giornaliero delle 03:00, quindi anche all'avvio.
+        # Best-effort isolato: un prune fallito non deve far fallire
+        # la sincronizzazione delle ricerche automatiche.
+        try:
+            pruned = check_events.prune_check_events(session)
+            session.commit()
+            if pruned:
+                logger.info(
+                    "Registro esiti controlli: rimossi %d eventi oltre "
+                    "la retention di %d giorni",
+                    pruned, check_events.RETENTION_DAYS)
+        except Exception:
+            session.rollback()
+            logger.exception(
+                "Prune registro esiti controlli fallito: riprovo al "
+                "prossimo job giornaliero")
         logger.info(
             "discover_new_weekends: sincronizzazione completata "
             "(create %d, riusate %d, disattivate %d)",
@@ -242,6 +261,25 @@ def _recover_session(session) -> None:
         logger.exception("Rollback della sessione dopo un errore di salvataggio fallito")
 
 
+def _scrape_serpapi_recorded(*args, **kwargs):
+    return check_events.recorded_attempt(
+        "serpapi", scrape_serpapi, *args, **kwargs)
+
+
+def _scrape_and_flush_events(use_serpapi, *args, **kwargs):
+    """Tentativo provider + flush registro, tutto nel thread worker.
+
+    La flush sta qui e non nel chiamante async (review PR #25): se
+    _run_pass viene cancellato mentre il provider e' in corso, il
+    worker termina comunque e registra l'esito raccolto.
+    """
+    try:
+        func = _scrape_serpapi_recorded if use_serpapi else _scrape_with_fallback
+        return func(*args, **kwargs)
+    finally:
+        check_events.flush_current_events(SessionLocal)
+
+
 def _scrape_with_fallback(origin, destination, departure_date, return_date, **kwargs):
     """Ryanair diretta prima (calendario mensile, poche richieste); se la
     tratta/data non e' venduta da Ryanair o la fonte fallisce, Google Flights.
@@ -261,7 +299,9 @@ def _scrape_with_fallback(origin, destination, departure_date, return_date, **kw
     """
     ryanair_no_fare = False
     try:
-        result = scrape_ryanair(origin, destination, departure_date, return_date, **kwargs)
+        result = check_events.recorded_attempt(
+            "ryanair", scrape_ryanair,
+            origin, destination, departure_date, return_date, **kwargs)
         ryanair_no_fare = result is None
     except ScraperError:
         logger.warning("Fonte Ryanair non disponibile per %s->%s, provo Google Flights",
@@ -270,7 +310,9 @@ def _scrape_with_fallback(origin, destination, departure_date, return_date, **kw
     if result is not None:
         return result
     try:
-        return scrape_google(origin, destination, departure_date, return_date, **kwargs)
+        return check_events.recorded_attempt(
+            "google_flights", scrape_google,
+            origin, destination, departure_date, return_date, **kwargs)
     except ScraperError as error:
         if ryanair_no_fare and (error.consent_required
                                 or error.kind == "consent_required"):
@@ -445,7 +487,7 @@ async def _scrape_search(session, search: MonitoredSearch):
 
     # La chiamata e' sincrona e bloccante (rete): fuori dall'event loop, una alla volta.
     return await run_scrape(
-        scrape_serpapi if use_serpapi else _scrape_with_fallback,
+        _scrape_and_flush_events, use_serpapi,
         origin, destination,
         departure_date, return_date,
         earliest_departure_hour=earliest_departure_hour,
@@ -515,6 +557,35 @@ def _log_definitive_failure(search: MonitoredSearch, error: ScraperError) -> Non
     _record_failure(search.id)
 
 
+
+async def _persist_check_events(events) -> None:
+    """Scrive gli esiti raccolti nel registro, best-effort fuori dal loop.
+
+    Sessione propria creata nel thread worker (mai la sessione
+    condivisa dello scheduler, che resta all'event loop): una
+    scrittura lenta del registro non deve bloccare Telegram e le
+    altre coroutine (review PR #25). Un fallimento del registro
+    (loggato da check_events.persist_events) non cambia scraping,
+    snapshot o alert.
+    """
+    if not events:
+        return
+    collected = list(events)
+
+    def _write():
+        session = SessionLocal()
+        try:
+            check_events.persist_events(session, collected)
+        finally:
+            session.close()
+
+    try:
+        await asyncio.to_thread(_write)
+    except Exception:
+        logger.exception(
+            "Scrittura registro esiti controlli fallita: scraping e "
+            "alert proseguono senza registro per questo tentativo")
+
 async def _run_pass(session, bot: Bot, searches: list[MonitoredSearch], *, cycle_id=None,
                     correlation_ids=None, attempt=1):
     """
@@ -534,7 +605,14 @@ async def _run_pass(session, bot: Bot, searches: list[MonitoredSearch], *, cycle
             correlation_id=(correlation_ids or {}).get(search.id),
             search_id=search.id, attempt=attempt,
         )
-        with context:
+        # Collector registro esiti: il contextvar viaggia nel thread
+        # scraper con la copia di contesto del runner; gli eventi
+        # raccolti si scrivono best-effort a fine tentativo, fuori
+        # dall'event loop con sessione worker propria.
+        events_collector = check_events.collector(
+            operation=check_events.OPERATION_SCHEDULED,
+            search_id=search.id, cycle_id=cycle_id)
+        with context, events_collector as collected_events:
             try:
                 # Riletta ora: /automatiche puo' averla disattivata (o
                 # cambiato fascia) dopo la selezione delle attive a
@@ -583,10 +661,15 @@ async def _run_pass(session, bot: Bot, searches: list[MonitoredSearch], *, cycle
                     retryable.append((search, error))
                 else:
                     _log_definitive_failure(search, error)
+                # Registro esiti per ultimo: anche se la scrittura
+                # fallisce (rollback, oggetti scaduti) non deve
+                # impedire log, contatori e ricerche seguenti.
+                await _persist_check_events(collected_events)
                 continue
             except Exception as error:
                 emit_exception("unexpected_scheduler_exception", error, stage="scrape")
                 logger.exception("Scraping fallito per search_id=%s", search.id)
+                await _persist_check_events(collected_events)
                 continue
 
         _record_success(search.id)   # risposta valida (anche "nessun volo"): azzera la serie
@@ -594,6 +677,7 @@ async def _run_pass(session, bot: Bot, searches: list[MonitoredSearch], *, cycle
         # tutti gli oggetti e rileggerli su una sessione inattiva solleverebbe PendingRollbackError
         # proprio nel gestore che deve isolare l'errore.
         label = (search.id, search.flight_key, search.origin, search.destination)
+        await _persist_check_events(collected_events)
         with diagnostic_context(
             operation="scheduled_search", cycle_id=cycle_id,
             correlation_id=(correlation_ids or {}).get(search.id),

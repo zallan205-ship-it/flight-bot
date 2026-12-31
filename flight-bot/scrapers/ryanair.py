@@ -61,11 +61,12 @@ def _fetch_month(origin: str, destination: str, month: str) -> dict[str, dict]:
             kind="timeout" if is_timeout
             else "http" if isinstance(status, int)
             else "transport",
+            source="ryanair",
         ) from exc
     except Exception as exc:
         raise ScraperError(
             f"Risposta tariffe Ryanair non interpretabile ({type(exc).__name__})",
-            kind="parse",
+            kind="parse", source="ryanair",
         ) from exc
 
     fares: dict[str, dict] = {}

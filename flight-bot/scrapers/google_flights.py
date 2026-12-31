@@ -265,9 +265,11 @@ class ScraperError(RuntimeError):
             else:
                 kind = "unknown"
         self.kind = kind
-        # Fonte che ha sollevato l'errore ("serpapi" per il provider
-        # SerpApi): la policy retry dello scheduler la usa per non
-        # ritentare mai richieste che consumano quota.
+        # Fonte che ha sollevato l'errore ("google_flights", "ryanair"
+        # o "serpapi", impostata da ogni provider): la policy retry
+        # dello scheduler la usa per non ritentare mai richieste che
+        # consumano quota, il registro esiti (check_events) per
+        # attribuire il tentativo alla fonte giusta.
         self.source = source
 
 
@@ -287,6 +289,7 @@ def _request(method: str, url: str, **kwargs):
             f"Richiesta {method.upper()} a Google fallita ({type(exc).__name__})",
             timed_out=isinstance(exc, PrimpTimeoutError),    # include DNSTimeoutError
             kind="timeout" if isinstance(exc, PrimpTimeoutError) else "transport",
+            source="google_flights",
         ) from exc
     try:
         response.raise_for_status()
@@ -298,7 +301,7 @@ def _request(method: str, url: str, **kwargs):
             f"Google ha risposto con errore HTTP "
             f"{getattr(response, 'status_code', '?')} alla richiesta {method.upper()}",
             status_code=status if isinstance(status, int) else None,
-            kind="http",
+            kind="http", source="google_flights",
         ) from exc
     try:
         final_host = urlsplit(getattr(response, "url", "")).hostname
@@ -338,7 +341,7 @@ def _response_text(response) -> str:
         raise ScraperError(
             f"Lettura della risposta di Google fallita ({type(exc).__name__})",
             timed_out=True,
-            kind="timeout",
+            kind="timeout", source="google_flights",
         ) from exc
     except Exception as exc:
         emit_exception("response_read_error", exc, stage="response_read")
@@ -363,7 +366,7 @@ def _fetch_html(query) -> str:
         raise ScraperError(
             "Google richiede una scelta di consenso (cooldown attivo): "
             "ricerca interrotta senza richiesta HTTP.",
-            consent_required=True,
+            consent_required=True, source="google_flights",
         )
     response = _request("get", GOOGLE_FLIGHTS_URL, params=query.params())
 
@@ -382,7 +385,7 @@ def _fetch_html(query) -> str:
         raise ScraperError(
             "Google richiede una scelta di consenso: ricerca interrotta "
             "senza inviare alcuna accettazione automatica.",
-            consent_required=True,
+            consent_required=True, source="google_flights",
         )
 
     return _response_text(response)
@@ -475,7 +478,7 @@ def search_leg(origin: str, destination: str, date: datetime,
             raise ScraperError(
                 "Risposta di Google Flights senza i marker attesi e senza "
                 "risultati: non è una risposta valida senza voli",
-                kind="unexpected_response",
+                kind="unexpected_response", source="google_flights",
             )
     except FlightsNotFound as exc:
         emit_exception("parse_anomaly", exc, stage="parse")
@@ -487,7 +490,7 @@ def search_leg(origin: str, destination: str, date: datetime,
         raise ScraperError(
             "Google Flights ha risposto con un errore (FlightsNotFound / "
             f"errorHasStatus: {exc}); non e' una risposta valida senza voli",
-            kind="flights_not_found",
+            kind="flights_not_found", source="google_flights",
         ) from exc
     except ScraperError:
         raise
@@ -499,6 +502,7 @@ def search_leg(origin: str, destination: str, date: datetime,
         raise ScraperError(
             f"Analisi della pagina Google Flights fallita ({type(exc).__name__})",
             kind="unexpected_response" if has_marker is False else "parse",
+            source="google_flights",
         ) from exc
 
     opzioni = []

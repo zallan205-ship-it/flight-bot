@@ -51,6 +51,17 @@ UNAVAILABLE = "Il servizio di ricerca non è momentaneamente disponibile. Riprov
 
 # ---------------------------------------------------------------- infrastruttura ----
 
+
+def _session_factory(session):
+    """SessionLocal realistica: 1a chiamata = sessione del ciclo,
+    successive = sessioni distinte (scrittura registro esiti fuori
+    dall'event loop con sessione worker propria, review PR #25)."""
+    calls = [0]
+    def factory():
+        calls[0] += 1
+        return session if calls[0] == 1 else MagicMock()
+    return factory
+
 def _search(search_id, return_date=False):
     return SimpleNamespace(
         id=search_id,
@@ -79,7 +90,7 @@ async def _run_cycle(searches, scrape, *, session=None, price_alert=None):
     session = session or MagicMock()
     session.query.return_value.filter_by.return_value.all.return_value = searches
     sleep = AsyncMock()
-    with patch.object(scheduler, "SessionLocal", return_value=session), \
+    with patch.object(scheduler, "SessionLocal", side_effect=_session_factory(session)), \
          patch.object(scheduler, "Bot", return_value=MagicMock(send_message=AsyncMock())), \
          patch.object(scheduler, "_sleep", new=sleep), \
          patch.object(scheduler, "scrape_google", side_effect=scrape), \
@@ -250,7 +261,7 @@ class _ThreadSpy:
         return getattr(self._inner, name)
 
 
-class TestNoDatabaseInTheScraperThread:
+class TestOnlyCheckEventSqlInTheScraperThread:
 
     def test_only_simple_values_reach_the_scraper(self):
         captured = {}
@@ -302,8 +313,8 @@ class TestNoDatabaseInTheScraperThread:
         assert set(session_threads) == {loop_thread}            # sessione: solo nel loop
         assert scraper_threads and all(t.startswith("scraper") for t in scraper_threads)
 
-    def test_no_sql_statement_is_issued_from_the_scraper_thread(self, tmp_path):
-        """Con ORM, pool e alerts.py REALI: nessuna istruzione SQL parte dal thread dello scraper."""
+    def test_only_check_event_sql_is_issued_from_the_scraper_thread(self, tmp_path):
+        """Con ORM, pool e alerts.py REALI: dal thread scraper parte solo la flush check_event."""
         engine = create_engine(f"sqlite:///{tmp_path / 'threads.db'}", pool_pre_ping=True)
         Base.metadata.create_all(engine)
         Session = sessionmaker(bind=engine, expire_on_commit=False)
@@ -316,16 +327,18 @@ class TestNoDatabaseInTheScraperThread:
                     flight_key=f"PSACAG{i:04d}"))
             setup.commit()
             by_departure = {s.departure_date: s.id for s in setup.query(MonitoredSearch)}
-        statement_threads, scraper_threads = [], []
-        event.listen(engine, "before_cursor_execute",
-                     lambda *a: statement_threads.append(threading.current_thread().name))
+        statements, scraper_threads = [], []
+        event.listen(
+            engine, "before_cursor_execute",
+            lambda conn, cursor, statement, *a: statements.append(
+                (threading.current_thread().name, statement)))
 
         def scrape(origin, destination, departure_date, return_date=None, **kwargs):
             scraper_threads.append(threading.current_thread().name)
             return _price(40.0 + by_departure[departure_date])      # nessun accesso al DB qui
 
         async def scenario():
-            statement_threads.clear()
+            statements.clear()
             with patch.object(scheduler, "SessionLocal", Session), \
                  patch.object(scheduler, "Bot", return_value=MagicMock(send_message=AsyncMock())), \
                  patch.object(scheduler, "_sleep", new=AsyncMock()), \
@@ -335,8 +348,21 @@ class TestNoDatabaseInTheScraperThread:
 
         loop_thread = asyncio.run(scenario())
 
-        assert len(statement_threads) > 5                        # il cycle ha davvero usato il DB
-        assert set(statement_threads) == {loop_thread}           # ...sempre dal thread del loop
+        assert len(statements) > 5                               # il cycle ha davvero usato il DB
+        # Fuori dal loop solo la scrittura del registro esiti, con
+        # sessione propria creata nel worker (review PR #25): la
+        # flush sta nel thread scraper a fine tentativo, cosi'
+        # sopravvive alla cancellazione del chiamante; mai altre
+        # tabelle, mai la sessione condivisa.
+        off_loop = [(thread, stmt) for thread, stmt in statements
+                    if thread != loop_thread]
+        assert off_loop, "registro esiti non scritto fuori dal loop"
+        assert all("check_event" in stmt
+                   or stmt.strip().split()[0].upper() in
+                   {"BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE"}
+                   for _, stmt in off_loop)
+        assert any(thread.startswith("scraper")
+                   for thread, _ in statements)
         assert len(scraper_threads) == 3
         assert all(t.startswith("scraper") for t in scraper_threads)
         engine.dispose()

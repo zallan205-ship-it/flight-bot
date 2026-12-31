@@ -1,16 +1,20 @@
-"""Salute del bot per il comando /stato (PR1 top 2, decisione 2026-12-31).
+"""Salute del bot per il comando /stato (top 2, decisione 2026-12-31).
 
-Nessuna nuova tabella e nessuna migrazione: /stato riassume onestamente
-solo i dati che esistono gia':
+PR1 mostrava onestamente solo i dati esistenti (ultimo PREZZO per
+fonte, non ultimo controllo). PR2 aggiunge il registro esiti
+check_event (check_events.py): /stato mostra ora, per fonte,
 
+- l'ultimo controllo VERO: ultimo tentativo riuscito (prezzo o
+  nessuna tariffa nelle fasce), ultimo fallimento (bloccato noto o
+  errore tecnico, con kind/status), conteggi esiti ultime 24 ore e
+  fallimenti 24h per tipo. Il registro parte dal deploy di PR2: i
+  controlli precedenti non sono ricostruibili e il messaggio lo dice,
+  invece di far sembrare fermo un bot che sta lavorando (audit salute
+  2026-12-31: 68 ricerche attive mai con snapshot, 0 fallimenti
+  definitivi, Google bloccato dal consenso dal 18/12);
+- l'ultimo prezzo rilevato (price_snapshot) e i prezzi 24h, come in
+  PR1: prezzo e controllo restano due dati distinti;
 - conteggi ricerche attive (automatiche / promosse / manuali) da DB;
-- per fonte, l'ultimo PREZZO rilevato (price_snapshot) e quanti prezzi
-  nelle ultime 24 ore. Non e' l'ultimo controllo riuscito: un controllo
-  senza tariffa nelle fasce (o con la fonte di fallback bloccata) non
-  lascia snapshot, e gli esiti dei controlli non sono ancora persistiti.
-  Il messaggio lo dice esplicitamente, per non far sembrare fermo un bot
-  che sta lavorando (audit salute 2026-12-31: 68 ricerche attive mai con
-  snapshot, 0 fallimenti definitivi);
 - ricerche in errore consecutivo dai contatori in memoria dello
   scheduler (azzerati a ogni riavvio, dichiarato nel messaggio);
 - quota SerpApi interna usata/residua (mese e ora);
@@ -28,14 +32,17 @@ esplicita e testata (incluso il cambio ora legale). Lo stato in memoria
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
-from models import AlertSent, MonitoredSearch, MonitorType, PriceSnapshot
+import check_events
+from models import (
+    AlertSent, CheckEvent, MonitoredSearch, MonitorType, PriceSnapshot,
+)
 
 ROME = ZoneInfo("Europe/Rome")
 
@@ -152,8 +159,17 @@ def _reset_state(*, clear_providers: bool = False) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Aggregazioni da DB (sola lettura, nessuna migrazione).
+# Aggregazioni da DB (sola lettura).
 # ---------------------------------------------------------------------------
+
+# Etichette esiti registro controlli per /stato.
+OUTCOME_LABELS = {
+    check_events.OUTCOME_PRICE: "prezzo",
+    check_events.OUTCOME_NO_FARE: "nessuna tariffa",
+    check_events.OUTCOME_BLOCKED: "bloccato",
+    check_events.OUTCOME_ERROR: "errore",
+}
+
 
 @dataclass
 class SourceHealth:
@@ -161,6 +177,18 @@ class SourceHealth:
     last_price_at: datetime | None  # UTC naive, come su DB
     prices_last_24h: int
     searches_last_24h: int
+    # Registro esiti check_event (PR2): timestamp UTC naive.
+    last_check_at: datetime | None = None
+    last_success_at: datetime | None = None
+    last_success_outcome: str | None = None
+    last_failure_at: datetime | None = None
+    last_failure_outcome: str | None = None
+    last_failure_kind: str | None = None
+    last_failure_status: int | None = None
+    checks_last_24h: dict[str, int] = field(default_factory=dict)
+    # (kind, outcome, conteggio) fallimenti 24h, piu' frequenti prima.
+    failures_last_24h_by_kind: list[tuple[str, str, int]] = field(
+        default_factory=list)
 
 
 @dataclass
@@ -182,6 +210,9 @@ class HealthReport:
     next_cycle_at: datetime | None = None
     failure_counts: dict[int, int] | None = None
     chronic_threshold: int = DEFAULT_CHRONIC_THRESHOLD
+    # Evento piu' vecchio conservato nel registro esiti (retention
+    # 90 giorni: NON e' la data di avvio del registro; None = vuoto).
+    check_register_since: datetime | None = None
 
 
 def collect_health(session: Session, *, now_utc: datetime,
@@ -221,17 +252,65 @@ def collect_health(session: Session, *, now_utc: datetime,
         ).filter(PriceSnapshot.scraped_at >= cutoff_24h)
         .group_by(PriceSnapshot.source).all()
     }
+    # Registro esiti (PR2): ultimo controllo per fonte/esito, conteggi
+    # 24h per esito, fallimenti 24h per tipo, dettaglio ultimo
+    # successo/fallimento (kind/status dell'evento piu' recente).
+    last_check_by_source = dict(session.query(
+        CheckEvent.source, func.max(CheckEvent.checked_at),
+    ).group_by(CheckEvent.source).all())
+    checks_24h: dict[str, dict[str, int]] = {}
+    for source, outcome, count in session.query(
+            CheckEvent.source, CheckEvent.outcome,
+            func.count(CheckEvent.id),
+    ).filter(CheckEvent.checked_at >= cutoff_24h) \
+            .group_by(CheckEvent.source, CheckEvent.outcome).all():
+        checks_24h.setdefault(source, {})[outcome] = count
+    failures_by_kind: dict[str, list[tuple[str, str, int]]] = {}
+    for source, kind, outcome, count in session.query(
+            CheckEvent.source, CheckEvent.kind, CheckEvent.outcome,
+            func.count(CheckEvent.id),
+    ).filter(
+            CheckEvent.checked_at >= cutoff_24h,
+            CheckEvent.outcome.in_(check_events.FAILURE_OUTCOMES),
+    ).group_by(CheckEvent.source, CheckEvent.kind,
+               CheckEvent.outcome).all():
+        failures_by_kind.setdefault(source, []).append(
+            (kind or "unknown", outcome, count))
+    for entries in failures_by_kind.values():
+        entries.sort(key=lambda item: (-item[2], item[0], item[1]))
+    check_register_since = session.query(
+        func.min(CheckEvent.checked_at)).scalar()
+
+    def _latest_event(source, outcomes):
+        return session.query(CheckEvent).filter(
+            CheckEvent.source == source,
+            CheckEvent.outcome.in_(outcomes),
+        ).order_by(CheckEvent.checked_at.desc(),
+                   CheckEvent.id.desc()).first()
+
     ordered = list(KNOWN_SOURCES) + sorted(
-        set(last_by_source) - set(KNOWN_SOURCES))
-    sources = [
-        SourceHealth(
+        (set(last_by_source) | set(last_check_by_source))
+        - set(KNOWN_SOURCES))
+    sources = []
+    for source in ordered:
+        success = _latest_event(source, check_events.SUCCESS_OUTCOMES)
+        failure = _latest_event(source, check_events.FAILURE_OUTCOMES)
+        sources.append(SourceHealth(
             source=source,
             last_price_at=last_by_source.get(source),
             prices_last_24h=recent_by_source.get(source, (0, 0))[0],
             searches_last_24h=recent_by_source.get(source, (0, 0))[1],
-        )
-        for source in ordered
-    ]
+            last_check_at=last_check_by_source.get(source),
+            last_success_at=success.checked_at if success else None,
+            last_success_outcome=success.outcome if success else None,
+            last_failure_at=failure.checked_at if failure else None,
+            last_failure_outcome=failure.outcome if failure else None,
+            last_failure_kind=failure.kind if failure else None,
+            last_failure_status=(
+                failure.status_code if failure else None),
+            checks_last_24h=checks_24h.get(source, {}),
+            failures_last_24h_by_kind=failures_by_kind.get(source, []),
+        ))
 
     last_alert_at = session.query(func.max(AlertSent.sent_at)).scalar()
     alerts_last_7d = session.query(func.count(AlertSent.id)).filter(
@@ -255,6 +334,7 @@ def collect_health(session: Session, *, now_utc: datetime,
         next_cycle_at=next_cycle,
         failure_counts=failures,
         chronic_threshold=chronic_threshold,
+        check_register_since=check_register_since,
     )
 
 
@@ -337,15 +417,69 @@ def format_health(report: HealthReport, *, now_utc: datetime) -> str:
     lines.append("")
 
     lines.append(
-        "Ultimo prezzo rilevato per fonte (non e' l'ultimo controllo: "
-        "un controllo senza tariffa nelle fasce non lascia un prezzo):")
+        "Controlli per fonte (registro esiti tentativi provider, "
+        f"retention {check_events.RETENTION_DAYS} giorni):")
     for source in report.sources:
         label = SOURCE_LABELS.get(source.source, source.source)
+        if source.last_check_at is None:
+            lines.append(
+                f"• {label}: nessun controllo registrato")
+        else:
+            if source.last_success_at is None:
+                success_text = "ultimo controllo riuscito: nessuno"
+            else:
+                outcome = OUTCOME_LABELS.get(
+                    source.last_success_outcome,
+                    source.last_success_outcome)
+                success_text = (
+                    f"ultimo controllo riuscito "
+                    f"{_format_moment(source.last_success_at)} "
+                    f"({_age_text(source.last_success_at, now_utc)}, "
+                    f"{outcome})")
+            counts = source.checks_last_24h
+            total_24h = sum(counts.values())
+            lines.append(
+                f"• {label}: {success_text} · ultime 24h: "
+                f"{_plural(total_24h, 'controllo', 'controlli')} "
+                f"({counts.get(check_events.OUTCOME_PRICE, 0)} prezzi, "
+                f"{counts.get(check_events.OUTCOME_NO_FARE, 0)} senza "
+                f"tariffa, "
+                f"{counts.get(check_events.OUTCOME_BLOCKED, 0)} "
+                f"bloccati, "
+                f"{counts.get(check_events.OUTCOME_ERROR, 0)} errori)")
+            if source.last_failure_at is None:
+                lines.append("  ultimo fallimento: nessuno registrato")
+            else:
+                failure_label = OUTCOME_LABELS.get(
+                    source.last_failure_outcome,
+                    source.last_failure_outcome)
+                detail = source.last_failure_kind or "unknown"
+                if source.last_failure_status is not None:
+                    detail += f" HTTP {source.last_failure_status}"
+                lines.append(
+                    f"  ultimo fallimento: {failure_label} "
+                    f"{_format_moment(source.last_failure_at)} "
+                    f"({_age_text(source.last_failure_at, now_utc)}, "
+                    f"{detail})")
+            if source.failures_last_24h_by_kind:
+                shown = source.failures_last_24h_by_kind[:4]
+                parts = [
+                    f"{kind} ({OUTCOME_LABELS.get(outcome, outcome)})"
+                    f"×{count}"
+                    for kind, outcome, count in shown]
+                if len(source.failures_last_24h_by_kind) > len(shown):
+                    parts.append(
+                        f"altri "
+                        f"{len(source.failures_last_24h_by_kind) - len(shown)} "
+                        f"tipi")
+                lines.append(
+                    "  fallimenti ultime 24h per tipo: "
+                    + ", ".join(parts))
         if source.last_price_at is None:
-            lines.append(f"• {label}: nessun prezzo mai rilevato")
+            lines.append("  ultimo prezzo: nessun prezzo mai rilevato")
         else:
             lines.append(
-                f"• {label}: {_format_moment(source.last_price_at)} "
+                f"  ultimo prezzo: {_format_moment(source.last_price_at)} "
                 f"({_age_text(source.last_price_at, now_utc)}) · "
                 f"{_plural(source.prices_last_24h, 'prezzo', 'prezzi')} "
                 f"nelle ultime 24h su "
@@ -391,9 +525,16 @@ def format_health(report: HealthReport, *, now_utc: datetime) -> str:
             f"negli ultimi 7 giorni")
 
     lines.append("")
-    lines.append(
-        "Nota: gli esiti dei singoli controlli (nessuna tariffa, fonte "
-        "bloccata, errore tecnico) non sono ancora registrati, quindi "
-        "questo stato mostra prezzi, quota e contatori esistenti, non "
-        "l'ultimo controllo riuscito per fonte.")
+    if report.check_register_since is None:
+        lines.append(
+            "Nota: il registro esiti controlli e' ancora vuoto "
+            "(parte dal deploy di questa versione): i controlli "
+            "precedenti non sono ricostruibili dagli snapshot prezzo.")
+    else:
+        lines.append(
+            "Nota: nel registro esiti controlli gli eventi sono "
+            "conservati dal "
+            f"{_format_moment(report.check_register_since)} "
+            "(retention 90 giorni): i controlli precedenti non "
+            "sono ricostruibili dagli snapshot prezzo.")
     return "\n".join(lines)

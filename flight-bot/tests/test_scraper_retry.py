@@ -73,6 +73,17 @@ VALID_EMPTY_PAGE = (
 TECH_SECRET = "SECRET-TECH-DETAIL-98765"
 
 
+
+def _session_factory(session):
+    """SessionLocal realistica: 1a chiamata = sessione del ciclo,
+    successive = sessioni distinte (scrittura registro esiti fuori
+    dall'event loop con sessione worker propria, review PR #25)."""
+    calls = [0]
+    def factory():
+        calls[0] += 1
+        return session if calls[0] == 1 else MagicMock()
+    return factory
+
 def _scheduler_log_text(caplog):
     formatter = logging.Formatter()
     return "\n".join(
@@ -376,7 +387,7 @@ def _run_cycle(searches, outcomes, *, bot=None, jitter=1.0, session=None, events
     async def fake_sleep(seconds):
         events.append(("sleep", seconds))
 
-    with patch.object(scheduler, "SessionLocal", return_value=session), \
+    with patch.object(scheduler, "SessionLocal", side_effect=_session_factory(session)), \
          patch.object(scheduler, "Bot", return_value=bot), \
          patch.object(scheduler, "_sleep", new=fake_sleep), \
          patch.object(scheduler.random, "uniform", return_value=jitter), \
@@ -1082,7 +1093,7 @@ class TestEventLoopStaysResponsive:
             session = MagicMock()
             session.query.return_value.filter_by.return_value.all.return_value = searches
             scrape, _ = _scripted_scrape(searches, {1: [_timeout(), _price(1)]}, [])
-            with patch.object(scheduler, "SessionLocal", return_value=session), \
+            with patch.object(scheduler, "SessionLocal", side_effect=_session_factory(session)), \
                  patch.object(scheduler, "Bot"), \
                  patch.object(scheduler, "_sleep", new=cooperative_wait), \
                  patch.object(scheduler.random, "uniform", return_value=1.0), \
@@ -1120,7 +1131,7 @@ def _run_cycle_real_scraper(searches, client):
     async def fake_sleep(seconds):
         events.append(("sleep", seconds))
 
-    with patch.object(scheduler, "SessionLocal", return_value=session), \
+    with patch.object(scheduler, "SessionLocal", side_effect=_session_factory(session)), \
          patch.object(scheduler, "Bot", return_value=bot), \
          patch.object(scheduler, "_sleep", new=fake_sleep), \
          patch.object(scheduler.random, "uniform", return_value=1.0), \
