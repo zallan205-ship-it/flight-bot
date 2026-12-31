@@ -6,6 +6,7 @@ per verificare la registrazione del job (nessun ciclo eseguito).
 """
 import asyncio
 import os
+import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -350,3 +351,44 @@ class TestStatoCommand:
         assert "Ryanair:" in text
         assert "Quota SerpApi interna: mese 0/200 usate, 200 residue" in text
         assert "Ricerche in errore consecutivo: nessuna" in text
+
+
+class TestReviewFixes:
+    """Regressioni review CodeRabbit PR #24."""
+
+    def test_cycle_finish_marker_even_if_session_creation_fails(self):
+        with patch.object(scheduler, "SessionLocal",
+                          side_effect=RuntimeError("db giu")):
+            with pytest.raises(RuntimeError):
+                asyncio.run(scheduler.run_scraping_cycle())
+        started, finished = health.last_cycle()
+        assert started is not None
+        assert finished is not None and finished >= started
+
+    def test_cycle_finish_marker_even_if_bot_creation_fails(self, session_factory):
+        with patch.object(scheduler, "SessionLocal", session_factory), \
+                patch.object(scheduler, "Bot",
+                             side_effect=RuntimeError("token")):
+            with pytest.raises(RuntimeError):
+                asyncio.run(scheduler.run_scraping_cycle())
+        started, finished = health.last_cycle()
+        assert started is not None and finished is not None
+
+    def test_stato_db_reads_run_off_event_loop(self, session_factory):
+        seen = {}
+        main_thread = threading.get_ident()
+
+        def recording_factory():
+            seen["thread"] = threading.get_ident()
+            return session_factory()
+
+        text = _run_stato(recording_factory)
+        assert text.startswith("🩺 Stato del bot")
+        assert seen["thread"] != main_thread
+
+    def test_stato_db_failure_is_generic_error(self):
+        def broken_factory():
+            raise RuntimeError("db giu")
+
+        text = _run_stato(broken_factory)
+        assert "Non sono riuscito a leggere lo stato" in text

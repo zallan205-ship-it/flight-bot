@@ -72,6 +72,7 @@ Comandi Telegram per la gestione dei monitoraggi.
   pulizia automatica dei duplicati esistenti e nessun gate alert
   tra ricerche gemelle.
 """
+import asyncio
 import logging
 import re
 import secrets
@@ -2622,33 +2623,46 @@ async def stato(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.args:
         await update.message.reply_text("Uso: /stato (senza argomenti)")
         return
+    # Stato in memoria letto qui, sull'event loop; le letture DB
+    # sincrone vanno in un thread worker con sessione propria, per non
+    # bloccare polling e altre coroutine (review PR #24).
+    last_started, last_finished = health.last_cycle()
+    state = (
+        health.process_started_at(), last_started, last_finished,
+        health.next_cycle_at(), health.failure_counts(),
+    )
+    try:
+        text = await asyncio.to_thread(_stato_text, *state)
+    except Exception:
+        logger.exception("Comando /stato fallito")
+        await update.message.reply_text(
+            "Non sono riuscito a leggere lo stato del bot. Riprova più tardi.")
+        return
+    await update.message.reply_text(text)
+
+
+def _stato_text(started_at, last_started, last_finished, next_cycle,
+                failures) -> str:
+    """Letture DB di /stato (thread worker, sessione propria)."""
     session = SessionLocal()
     try:
         now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
-        last_started, last_finished = health.last_cycle()
         report = health.collect_health(
             session,
             now_utc=now_utc,
             quota_usage=_serpapi_usage(session),
             quota_month_limit=SERPAPI_MONTHLY_LIMIT,
             quota_hour_limit=SERPAPI_HOURLY_LIMIT,
-            started_at=health.process_started_at(),
+            started_at=started_at,
             last_cycle_started_at=last_started,
             last_cycle_finished_at=last_finished,
-            next_cycle=health.next_cycle_at(),
-            failures=health.failure_counts(),
+            next_cycle=next_cycle,
+            failures=failures,
             chronic_threshold=ADMIN_ALERT_FAILURE_THRESHOLD,
         )
-        text = health.format_health(report, now_utc=now_utc)
-    except Exception:
-        session.rollback()
-        logger.exception("Comando /stato fallito")
-        await update.message.reply_text(
-            "Non sono riuscito a leggere lo stato del bot. Riprova più tardi.")
-        return
+        return health.format_health(report, now_utc=now_utc)
     finally:
         session.close()
-    await update.message.reply_text(text)
 
 
 # Tutti i comandi del bot, unica fonte per handler e menu Telegram:

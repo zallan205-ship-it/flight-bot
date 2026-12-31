@@ -613,7 +613,17 @@ async def _run_pass(session, bot: Bot, searches: list[MonitoredSearch], *, cycle
 
 
 async def run_scraping_cycle():
+    # Il marcatore di fine deve partire anche se la costruzione di
+    # sessione/Bot fallisce prima del try interno: altrimenti /stato
+    # mostrerebbe un ciclo "in corso" per sempre (review PR #24).
     health.mark_cycle_started()
+    try:
+        await _run_scraping_cycle_body()
+    finally:
+        health.mark_cycle_finished()
+
+
+async def _run_scraping_cycle_body():
     cycle_id = new_id()
     correlation_ids = {}
     session = SessionLocal()
@@ -660,7 +670,6 @@ async def run_scraping_cycle():
         await _update_admin_alert(session, bot, searches_by_id)
     finally:
         session.close()
-        health.mark_cycle_finished()
 
 
 def deactivate_expired_searches():
