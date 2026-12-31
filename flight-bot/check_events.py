@@ -43,6 +43,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+from sqlalchemy import text
+
 from models import CheckEvent
 
 logger = logging.getLogger("flight_bot.check_events")
@@ -65,6 +67,13 @@ OPERATION_SCHEDULED = "scheduled"
 OPERATION_MANUAL_CERCA = "manual_cerca"
 
 RETENTION_DAYS = 90
+
+# Deadline della scrittura su PostgreSQL (review PR #25): il flush gira
+# sul worker scraper condiviso, quindi un lock sulla tabella non deve
+# tenere in coda i controlli provider. SET LOCAL vale solo per la
+# transazione del registro, che persist_events committa o rollbacka.
+PERSIST_LOCK_TIMEOUT_MS = 2000
+PERSIST_STATEMENT_TIMEOUT_MS = 5000
 
 
 @dataclass
@@ -219,6 +228,15 @@ def persist_events(session, events: list[CollectedEvent]) -> bool:
     if not events:
         return True
     try:
+        bind = session.get_bind()
+        if getattr(getattr(bind, "dialect", None), "name", None) \
+                == "postgresql":
+            session.execute(text(
+                f"SET LOCAL lock_timeout = "
+                f"'{PERSIST_LOCK_TIMEOUT_MS}ms'"))
+            session.execute(text(
+                f"SET LOCAL statement_timeout = "
+                f"'{PERSIST_STATEMENT_TIMEOUT_MS}ms'"))
         with session.begin_nested():
             session.add_all([
                 CheckEvent(

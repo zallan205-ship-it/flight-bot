@@ -280,6 +280,30 @@ class TestPersistEvents:
         assert check_events.persist_events(session, []) is True
         assert session.query(CheckEvent).count() == 0
 
+    @pytest.mark.parametrize("dialect,expected", [
+        ("postgresql", [
+            "SET LOCAL lock_timeout = '2000ms'",
+            "SET LOCAL statement_timeout = '5000ms'",
+        ]),
+        ("sqlite", []),
+    ])
+    def test_persist_postgres_deadlines_only(self, dialect, expected):
+        # Review PR #25: una scrittura lenta non deve tenere occupato
+        # il worker scraper; deadline solo PostgreSQL (SQLite le
+        # rifiuterebbe), impostate prima dell'inserimento.
+        fake = MagicMock()
+        fake.get_bind.return_value.dialect.name = dialect
+        event = check_events.CollectedEvent(
+            checked_at=NOW_UTC, source="ryanair",
+            operation=check_events.OPERATION_SCHEDULED,
+            search_id=1, cycle_id=None, outcome="price")
+        assert check_events.persist_events(fake, [event]) is True
+        statements = [str(call.args[0])
+                      for call in fake.execute.call_args_list]
+        assert statements == expected
+        fake.add_all.assert_called_once()
+        fake.commit.assert_called_once_with()
+
 
 class TestSchedulerIntegration:
     def test_run_pass_persists_events_and_snapshot(
